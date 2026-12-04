@@ -32,7 +32,9 @@ One file, no installer, free. For 64-bit Windows 11 (see [Supported Windows vers
 
 The exe is not code signed, so Windows may show "Windows protected your PC". Click **More info**, then **Run anyway**. See [Windows says it's unsafe?](#windows-says-its-unsafe)
 
-Closing the window keeps Screentime in the tray. Click the tray icon to open it again.
+Closing the window quits the app. Tracking carries on: the tray icon belongs to
+the small tracker process, not to the window. Click the icon to open the window
+again, or right-click it to pause or stop.
 
 ## Features
 
@@ -54,8 +56,10 @@ Measured on Windows 11 while tracking normal use:
 
 | | |
 |---|---|
-| Memory | 9.6 MB (8.1 MB for the separate tracker in a source build) |
+| Memory | 2.4 MB while it runs in the background |
+| Memory, window open | 9.2 MB (only while you are looking at it) |
 | CPU | ~0% |
+| Threads | 2 |
 | Network | none (0 connections) |
 
 It is pure Rust and native Windows code: no browser engine and no background service.
@@ -82,7 +86,7 @@ Next to the database there is a small `config.ini` with your settings, and a `tr
 
 A small windowless tracker checks the foreground window once a second and records which app it belongs to. It only counts a window that is visible, not minimized, not hidden by Windows, and not a tool window or pop-up, and it stops counting when you are idle or the screen is locked. Sessions are written to the database every 30 seconds and when the tracker stops, so a crash loses at most half a minute.
 
-The window you see is a separate process that reads the same database read-only. "Start at login" runs only the tracker (`Screentime.exe --tracker`), using a normal entry under `HKEY_CURRENT_USER\...\Run`. No admin rights are needed.
+The tracker also owns the tray icon. The window you see is a separate process that reads the same database read-only and exits the moment you close it, so nothing stays resident but the tracker. "Start at login" runs only the tracker (`Screentime.exe --tracker`), using a normal entry under `HKEY_CURRENT_USER\...\Run`. No admin rights are needed.
 
 ## Supported Windows versions
 
@@ -139,7 +143,7 @@ Run the tests with `cargo test --workspace`.
 
 Code layout:
 
-- `core`: the tracker state machine, Win32 probes, SQLite storage, reports, export and settings.
+- `core`: the tracker state machine, Win32 probes, SQLite storage, reports, export, settings and the tray icon.
 - `gui`: the desktop app, built with [iced](https://iced.rs).
 - `cli`: the command line tool and the standalone tracker.
 

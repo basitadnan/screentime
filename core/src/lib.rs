@@ -6,6 +6,7 @@
 
 pub mod config;
 pub mod export;
+pub mod logo;
 pub mod names;
 pub mod report;
 pub mod store;
@@ -14,6 +15,8 @@ pub mod tracker;
 
 #[cfg(windows)]
 pub mod daemon;
+#[cfg(windows)]
+pub mod tray;
 #[cfg(windows)]
 pub mod win;
 #[cfg(windows)]

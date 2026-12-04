@@ -16,7 +16,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW,
     RegisterClassW, TranslateMessage, MSG, PM_REMOVE, QS_ALLINPUT, WM_ENDSESSION,
-    WM_POWERBROADCAST, WM_QUERYENDSESSION, WNDCLASSW,
+    WM_LBUTTONUP, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP, WNDCLASSW,
 };
 
 use crate::config::Config;
@@ -24,7 +24,9 @@ use crate::names;
 use crate::store::{self, Store};
 use crate::time::{local_day_end, now_ts};
 use crate::tracker::{Sample, Tracker};
+use crate::tray::{self, Tray};
 use crate::win::{self, NamedEvent};
+use crate::win_ui;
 
 /// How often finished/open sessions are committed. Bounds crash loss.
 pub const FLUSH_EVERY_SECS: u64 = 30;
@@ -123,10 +125,13 @@ fn refresh_app_names(store: &Store) {
     }
 }
 
-/// Everything the window procedure needs to save on shutdown.
+/// Everything the window procedure needs to save on shutdown, plus the
+/// settings and tray the menu acts on.
 struct Ctx {
     store: Store,
     tracker: Tracker,
+    config: Config,
+    tray: Option<Tray>,
     ending: bool,
 }
 
@@ -172,12 +177,79 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             save_now("suspend");
             1
         }
+        tray::WM_TRAY => {
+            on_tray(lp);
+            0
+        }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
 
+/// A left click opens the app; a right click opens the menu.
+fn on_tray(event: LPARAM) {
+    match event as u32 {
+        WM_LBUTTONUP => open_app(),
+        WM_RBUTTONUP => {
+            // The menu runs its own message loop, so the seconds it is open
+            // would be counted against whatever was in front. End the session
+            // first; the next tick starts a fresh one.
+            save_now("tray menu");
+            let picked = CTX.with(|c| {
+                let c = c.borrow();
+                let ctx = c.as_ref()?;
+                ctx.tray.as_ref()?.menu(ctx.config.paused)
+            });
+            match picked {
+                Some(tray::Action::Open) => open_app(),
+                Some(tray::Action::TogglePause) => toggle_pause(),
+                Some(tray::Action::StopTracking) => {
+                    win::signal_stop();
+                }
+                None => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Flip tracking on or off from the tray and remember it, exactly as the
+/// Settings switch does.
+fn toggle_pause() {
+    CTX.with(|c| {
+        let mut c = c.borrow_mut();
+        let Some(ctx) = c.as_mut() else { return };
+        let mut config = ctx.config;
+        config.paused = !config.paused;
+        if let Err(e) = config.save() {
+            log(&format!("save config: {e}"));
+        }
+        ctx.config = config;
+        if config.paused {
+            ctx.tracker.close();
+            if let Err(e) = ctx.store.flush(&mut ctx.tracker) {
+                log(&format!("flush on pause: {e}"));
+            }
+        }
+        if let Some(t) = &ctx.tray {
+            t.set_paused(config.paused);
+        }
+    });
+}
+
+/// Start the window process. A second launch of it raises the window it
+/// already has instead of opening another.
+fn open_app() {
+    let Ok(me) = std::env::current_exe() else { return };
+    let sibling = me.with_file_name("screentime-app.exe");
+    let exe = if sibling.exists() { sibling } else { me };
+    win_ui::allow_any_foreground();
+    if let Err(e) = std::process::Command::new(exe).spawn() {
+        log(&format!("open app: {e}"));
+    }
+}
+
 /// A hidden top-level window (message-only windows miss these broadcasts).
-fn create_listener_window() -> bool {
+fn create_listener_window() -> Option<HWND> {
     unsafe {
         let class = win::wide("ScreentimeTrackerListener");
         let inst = GetModuleHandleW(null());
@@ -202,7 +274,7 @@ fn create_listener_window() -> bool {
             inst,
             null(),
         );
-        !hwnd.is_null()
+        (!hwnd.is_null()).then_some(hwnd)
     }
 }
 
@@ -235,13 +307,19 @@ pub fn run() -> Result<Exit, String> {
     let path = store::default_db_path();
     let store = Store::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
     refresh_app_names(&store);
-    let mut config = Config::load();
+    let config = Config::load();
     let mut tracker = Tracker::new(local_day_end);
     tracker.set_idle_limit(config.idle_secs());
-    CTX.with(|c| *c.borrow_mut() = Some(Ctx { store, tracker, ending: false }));
-    if !create_listener_window() {
+    let hwnd = create_listener_window();
+    if hwnd.is_none() {
         log("cannot create listener window; shutdown saves rely on the 30 s flush");
     }
+    // The icon lives with the process that runs anyway, so the window can exit.
+    let tray = hwnd.and_then(|h| Tray::create(h, config.paused));
+    if tray.is_none() {
+        log("cannot create the tray icon");
+    }
+    CTX.with(|c| *c.borrow_mut() = Some(Ctx { store, tracker, config, tray, ending: false }));
 
     let mut probe = Probe::new();
     let mut last_flush = Instant::now();
@@ -252,7 +330,7 @@ pub fn run() -> Result<Exit, String> {
             let mut c = c.borrow_mut();
             let ctx = c.as_mut().expect("context set");
             let was_open = ctx.tracker.is_open();
-            if config.paused {
+            if ctx.config.paused {
                 ctx.tracker.close();
             } else {
                 let sample = probe.sample(&ctx.store, ctx.tracker.idle_limit());
@@ -269,7 +347,7 @@ pub fn run() -> Result<Exit, String> {
                 }
                 if due {
                     // Pick up hand edits of config.ini too.
-                    config = apply_config(ctx, config, Config::load());
+                    apply_config(ctx, Config::load());
                 }
                 last_flush = Instant::now();
             }
@@ -283,7 +361,7 @@ pub fn run() -> Result<Exit, String> {
                 x if x == WAIT_OBJECT_0 + 1 => CTX.with(|c| {
                     let mut c = c.borrow_mut();
                     let ctx = c.as_mut().expect("context set");
-                    config = apply_config(ctx, config, Config::load());
+                    apply_config(ctx, Config::load());
                 }),
                 x if x == WAIT_OBJECT_0 + 2 => {
                     if pump_messages() {
@@ -302,10 +380,15 @@ pub fn run() -> Result<Exit, String> {
         ctx.tracker.close();
         ctx.store.flush(&mut ctx.tracker).map_err(|e| format!("final flush: {e}"))
     })?;
+    // Drop the context so the tray icon is removed; the process exits without
+    // running destructors.
+    CTX.with(|c| c.borrow_mut().take());
     Ok(Exit::Stopped)
 }
 
-fn apply_config(ctx: &mut Ctx, old: Config, new: Config) -> Config {
+/// Adopt new settings, closing the open session if tracking was just paused.
+fn apply_config(ctx: &mut Ctx, new: Config) {
+    let old = ctx.config;
     if new.idle_minutes != old.idle_minutes {
         ctx.tracker.set_idle_limit(new.idle_secs());
     }
@@ -315,5 +398,10 @@ fn apply_config(ctx: &mut Ctx, old: Config, new: Config) -> Config {
             log(&format!("flush on pause: {e}"));
         }
     }
-    new
+    if new.paused != old.paused {
+        if let Some(t) = &ctx.tray {
+            t.set_paused(new.paused);
+        }
+    }
+    ctx.config = new;
 }

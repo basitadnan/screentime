@@ -1,15 +1,14 @@
 //! Screentime desktop app. Reads the tracker's database read-only; closing
-//! the window keeps it in the tray, and the tracker runs independently.
+//! the window exits this process. The tracker owns the tray icon and starts
+//! this exe when it is clicked.
 #![windows_subsystem = "windows"]
 
 mod app;
 mod chart;
 mod data;
-mod logo;
 mod palette;
 mod smooth;
 mod style;
-mod tray;
 mod views;
 
 use screentime_core::{win, win_ui};

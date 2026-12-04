@@ -1,22 +1,21 @@
 //! Application state and update logic.
 //!
-//! Runs as an iced *daemon*: the app lives in the tray, and the window is
-//! created when shown and destroyed when closed ("hide to tray"), so a
-//! closed window holds no renderer memory at all.
+//! The window is the whole app: closing it exits the process. The tracker
+//! owns the tray icon and starts this exe when it is clicked.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use chrono::NaiveDate;
 use iced::keyboard::{self, key::Named, Key};
-use iced::{window, Point, Size, Subscription, Task, Theme};
+use iced::futures::{channel::mpsc::Sender, SinkExt, Stream};
+use iced::{stream, window, Point, Size, Subscription, Task, Theme};
 use screentime_core::config::{Config, ThemePref, IDLE_CHOICES};
 use screentime_core::export::Format;
 use screentime_core::{store, win, win_ui};
 
 use crate::data::{Rows, Snapshot, Source};
-use crate::tray::{self, External, Tray};
-use crate::{logo, style, views};
+use crate::{style, views};
 
 pub const WINDOW_SIZE: Size = Size::new(460.0, 800.0);
 /// The dial sweeps to "now" once, when the window opens.
@@ -36,9 +35,10 @@ pub enum Screen {
 
 #[derive(Debug, Clone)]
 pub enum Msg {
-    External(External),
     WindowOpened(window::Id),
     WindowClosed(window::Id),
+    /// A second launch asked for the window.
+    Raise,
     Refresh,
     Frame,
     Show(Screen),
@@ -108,7 +108,6 @@ pub struct App {
     reveal_at: Option<Instant>,
     /// Extra zoom on top of Windows scaling (`SCREENTIME_ZOOM`, for recordings).
     zoom: f32,
-    tray: Option<Tray>,
     scale: f32,
     dark_override: Option<bool>,
     capture: Option<Capture>,
@@ -192,7 +191,6 @@ impl App {
             first_run_setup();
         }
         let config = Config::load();
-        let start_hidden = std::env::args().any(|a| a == "--tray");
         let mut app = App {
             window: None,
             screen: Screen::Today,
@@ -208,13 +206,12 @@ impl App {
             focus_at: None,
             reveal_at: None,
             zoom: std::env::var("SCREENTIME_ZOOM").ok().and_then(|z| z.parse().ok()).filter(|z: &f32| (0.5..=3.0).contains(z)).unwrap_or(1.0),
-            tray: if capture.is_none() { Tray::create(config.paused) } else { None },
             scale: 1.0,
             dark_override: None,
             capture,
             config,
         };
-        let task = if start_hidden && app.capture.is_none() { Task::none() } else { app.open_window() };
+        let task = app.open_window();
         (app, task)
     }
 
@@ -314,7 +311,7 @@ impl App {
                 } else if self.selected.is_some() {
                     self.selected = None;
                 } else if let Some(id) = self.window {
-                    // Same as closing the window: back to the tray.
+                    // Same as the close button: the app is done.
                     return window::close(id);
                 }
             }
@@ -327,14 +324,8 @@ impl App {
         self.snap = self.source.load();
         self.tracker_running = win::tracker_running();
         self.startup_on = win::get_startup().is_some();
-        // Settings may have been changed from the CLI.
-        let fresh = Config::load();
-        if fresh != self.config {
-            self.config = fresh;
-            if let Some(t) = &self.tray {
-                t.set_paused(fresh.paused);
-            }
-        }
+        // Settings may have been changed from the CLI or the tray menu.
+        self.config = Config::load();
     }
 
     fn open_window(&mut self) -> Task<Msg> {
@@ -357,7 +348,7 @@ impl App {
             size: WINDOW_SIZE,
             position,
             min_size: Some(Size::new(400.0, 560.0)),
-            icon: window::icon::from_rgba(logo::render(64), 64, 64).ok(),
+            icon: window::icon::from_rgba(screentime_core::logo::render(64), 64, 64).ok(),
             exit_on_close_request: true,
             ..window::Settings::default()
         });
@@ -370,9 +361,6 @@ impl App {
             self.export_note = Some(Err(format!("Could not save settings: {e}")));
         }
         win::signal_reload();
-        if let Some(t) = &self.tray {
-            t.set_paused(self.config.paused);
-        }
     }
 
     fn export(&mut self, format: Format) -> Result<PathBuf, String> {
@@ -391,19 +379,6 @@ impl App {
 
     fn update(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
-            Msg::External(e) => match e {
-                External::Open => return self.open_window(),
-                External::TogglePause => {
-                    self.config.paused = !self.config.paused;
-                    self.save_config();
-                }
-                External::StopTracking => {
-                    win::signal_stop();
-                    return iced::exit();
-                }
-                External::Quit => return iced::exit(),
-                External::ThemeChanged => self.system_dark = win_ui::system_dark_mode(),
-            },
             Msg::WindowOpened(id) => {
                 if self.capture.is_some() {
                     return window::scale_factor(id).map(Msg::CaptureScale);
@@ -414,12 +389,13 @@ impl App {
                     self.window = None;
                     self.reveal_at = None;
                     self.focus_at = None;
-                    // Nothing left to draw: hand the freed pages back now
-                    // instead of sitting in the tray holding them.
-                    win::trim_working_set();
+                    // The tracker keeps running and owns the tray icon; this
+                    // process has nothing left to do.
+                    return iced::exit();
                 }
             }
             Msg::Refresh => self.refresh(),
+            Msg::Raise => return self.open_window(),
             Msg::Frame => {
                 if self.reveal() >= 1.0 {
                     self.reveal_at = None;
@@ -539,12 +515,9 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Msg> {
-        let mut subs = vec![
-            Subscription::run(tray::events).map(Msg::External),
-            window::close_events().map(Msg::WindowClosed),
-        ];
+        let mut subs = vec![show_events(), window::close_events().map(Msg::WindowClosed)];
         if self.window.is_some() && self.capture.is_none() {
-            subs.push(Subscription::run(tray::refresh_ticker).map(|_| Msg::Refresh));
+            subs.push(Subscription::run(refresh_ticker).map(|_| Msg::Refresh));
             subs.push(keyboard::listen().map(Msg::Key));
         }
         if self.animating() {
@@ -552,4 +525,39 @@ impl App {
         }
         Subscription::batch(subs)
     }
+}
+
+/// A second launch fires this event instead of opening another window, so the
+/// one we have comes to the front.
+fn show_events() -> Subscription<Msg> {
+    Subscription::run(|| {
+        stream::channel(1, async |mut tx: Sender<Msg>| {
+            if let Some(show) = win::NamedEvent::create(&crate::instance_name(win::names::APP_SHOW)) {
+                std::thread::spawn(move || {
+                    while show.wait(u32::MAX) {
+                        if tx.try_send(Msg::Raise).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            std::future::pending::<()>().await;
+        })
+    })
+}
+
+/// One tick every 30 s while the window is open.
+fn refresh_ticker() -> impl Stream<Item = ()> {
+    stream::channel(1, async |mut tx: Sender<()>| loop {
+        // A detached sleeper thread per tick keeps the executor free; the
+        // stream (and with it the loop) ends when the window closes.
+        let (done_tx, done_rx) = iced::futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(30));
+            let _ = done_tx.send(());
+        });
+        if done_rx.await.is_err() || tx.send(()).await.is_err() {
+            break;
+        }
+    })
 }

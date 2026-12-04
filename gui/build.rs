@@ -2,7 +2,7 @@
 //! version info (FileDescription "Screentime", which is also how the tracker
 //! names this app).
 
-#[path = "src/logo.rs"]
+#[path = "../core/src/logo.rs"]
 mod logo;
 
 use std::io::Write;
@@ -52,7 +52,7 @@ fn ico(path: &Path) {
 }
 
 fn main() {
-    println!("cargo:rerun-if-changed=src/logo.rs");
+    println!("cargo:rerun-if-changed=../core/src/logo.rs");
     println!("cargo:rerun-if-changed=build.rs");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;

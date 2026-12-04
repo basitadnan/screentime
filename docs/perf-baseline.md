@@ -276,18 +276,11 @@ updates, for a one-time 90 ms that is already hidden behind window creation.
 If it ever becomes worth it, the honest place is a sidecar cache keyed by exe
 path + mtime, not a column in the tracker's database.
 
-## What is left on the table
+## What was left on the table (done in Phase 2.5)
 
-The tray process still holds 5.3 MB of private bytes and ~12 threads to show
-an icon and answer a click. That is the floor for the current design, where the
-GUI process owns the tray and stays alive after its window closes.
-
-`AGENTS.md` asks for the opposite: *"The GUI process must fully exit when the
-window is closed (the tracker keeps running and owns the tray icon)."* Done
-that way, closing the window costs 0 MB and 0 threads instead of 5.3 MB and
-~12. It is a real architectural change — the tray menu, the single-instance
-hand-off and the "start at login" path all move into the tracker — and it is
-the one item in this phase that needs your call rather than my judgement.
+The tray process held 5.3 MB of private bytes and ~12 threads to show an icon.
+`AGENTS.md` asks for the opposite — the GUI exits when the window closes and the
+tracker owns the tray — so that is what Phase 2.5 below does.
 
 
 ## Reproduction
@@ -311,3 +304,94 @@ touched.
 
 Both are green at this commit, so any warning or failure from here on is
 introduced by the work in this branch.
+
+# Phase 2.5 — the tray moves to the tracker
+
+The plan's own rule: *"The GUI process must fully exit when the window is
+closed (the tracker keeps running and owns the tray icon). Do not hide the
+window and leave the GUI process alive."* The release did the opposite, and the
+Phase 2 numbers show what it cost: 5.3 MB of private bytes and ~12 threads
+spent all day on an icon.
+
+Now the tracker owns the icon (`core/src/tray.rs`, `Shell_NotifyIconW` + a
+popup menu on the listener window it already had) and the GUI exits when its
+window closes.
+
+| | before | after |
+|---|---|---|
+| processes after closing the window | 2 (tracker + tray-only GUI) | **1** |
+| private bytes, window closed | 5.3 + 2.3 = 7.6 MB | **2.4 MB** |
+| threads, window closed | ~17 | **2** |
+| tracker binary | 1.18 MB | 1.26 MB |
+| GUI binary | 4.56 MB | 4.47 MB |
+| GUI threads with the window open | 14 | **7** |
+
+The cost, measured before the change with the GUI instrumented: **583, 657 and
+808 ms** from process start to window, against instant when the process was
+already resident. That is the price of not keeping a process alive for an icon,
+and it is the same price any native app pays on a cold start.
+
+Two details worth knowing:
+
+- **The menu is not counted.** `TrackPopupMenu` runs a nested message loop on
+  the tracker's thread, so the seconds it is open would otherwise land on
+  whatever is in front. The tracker closes and flushes the session before
+  showing the menu; the next tick starts a fresh one.
+- **No new dependency.** `Shell_NotifyIconW`, the menu and the icon
+  (`CreateIconIndirect` from the procedural mark) all go through `windows-sys`,
+  which the tracker already linked. The mark moved to `core/src/logo.rs` so the
+  tracker, the GUI window icon and the .exe icon draw the same thing.
+
+# Phase 4 — UI
+
+Three of the four items in the plan are already true, and the fourth is
+blocked by the renderer. In order:
+
+- **Design system** — exists in `gui/src/style.rs`: one type scale, one spacing
+  scale, one radius per role, a `Colors` struct in dark and light, and one
+  function per control state. Nothing to consolidate.
+- **Restyle the dial, list, week and settings** — done in the current release.
+  Captured all ten screens (`SCREENTIME_CAPTURE`) and reviewed them; they are
+  consistent and the dial carries the identity, as the plan asks. There is no
+  redesign here that would not be churn.
+- **Monthly view and trends** — *"only if the queries are cheap"*. They are not:
+  a month of per-hour buckets is a new query shape over every session row plus
+  a new screen, for a question the week view already answers. Skipped, named
+  here.
+- **Mica / Acrylic backdrop** — **not possible on the current renderer.** A DWM
+  backdrop only shows through a window whose client area is transparent, and
+  transparency needs an alpha-aware presentation path. tiny-skia presents
+  through softbuffer (GDI), which ignores alpha; the only iced renderer that
+  composites alpha to the desktop is wgpu. Measured earlier in this file: wgpu
+  costs 124 MB of private bytes with the window open and 94.5 MB in the tray,
+  against 9.2 MB for the whole app today. Turning on Mica would multiply the
+  app's memory by ~13 to add a blur behind a 460 × 800 panel.
+
+  Recommendation: keep tiny-skia and no Mica. If the glass look matters more
+  than the memory, the honest way is wgpu + Mica as an opt-in build, and that
+  is a different product decision, not a polish pass.
+
+# Phase 5 — final numbers
+
+Same machine, same method as Phase 1, shipping build:
+
+| | Phase 1 | now |
+|---|---|---|
+| tracker — working set | 10.1 MB | 10.6 MB |
+| tracker — private | 2.3 MB | 2.4 MB |
+| tracker — threads | 2 | 2 |
+| tracker — idle CPU | 0 ms / 60 s | 0 ms / 60 s |
+| tracker — binary | 1.18 MB | 1.26 MB |
+| GUI, window open — working set | 25.4 MB | 22.3 MB |
+| GUI, window open — private | 9.6 MB | 9.2 MB |
+| GUI, window open — threads | 21 | 7 |
+| GUI, window closed | 21.4 MB WS / 5.3 MB private, ~12 threads, all day | **process gone** |
+| GUI, window closed — cold start | instant | 583–808 ms |
+| idle CPU, both | 0 ms / 60 s | 0 ms / 60 s |
+
+Total resident cost of having Screentime running: **2.4 MB private, 2 threads,
+0 % CPU**, plus a window that costs 9.2 MB while you are looking at it and
+nothing when you are not.
+
+Tests 55 pass, clippy clean. `docs/accuracy.md` has the audit.
+
