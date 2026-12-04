@@ -96,6 +96,27 @@ pub fn colors(dark: bool) -> Colors {
     }
 }
 
+impl Colors {
+    /// The same palette with alpha on the surfaces so the blurred DWM
+    /// backdrop shows through. Text stays opaque for legibility.
+    pub fn glass(self) -> Self {
+        let (bg, surface, strong, hair, track, past) = if self.dark {
+            (0.35, 0.55, 0.70, 0.70, 0.45, 0.55)
+        } else {
+            (0.42, 0.70, 0.82, 0.85, 0.50, 0.60)
+        };
+        Self {
+            bg: alpha(self.bg, bg),
+            surface: alpha(self.surface, surface),
+            surface_strong: alpha(self.surface_strong, strong),
+            hairline: alpha(self.hairline, hair),
+            track: alpha(self.track, track),
+            track_past: alpha(self.track_past, past),
+            ..self
+        }
+    }
+}
+
 pub fn theme(c: &Colors) -> Theme {
     Theme::custom(
         if c.dark { "Screentime Dark" } else { "Screentime Light" }.to_string(),
@@ -116,15 +137,26 @@ pub const fn alpha(c: Color, a: f32) -> Color {
 
 // ------------------------------------------------------------------ styles
 
-/// The window itself. Over a Mica backdrop the background is a tint, so the
-/// blurred wallpaper shows through; without one it stays opaque.
-pub fn window(c: Colors, glass: bool) -> impl Fn(&Theme) -> container::Style {
-    let bg = if glass { alpha(c.bg, if c.dark { 0.66 } else { 0.72 }) } else { c.bg };
-    move |_| container::Style { background: Some(bg.into()), text_color: Some(c.ink), ..Default::default() }
+/// The window itself. `App::colors` has already applied the glass alphas.
+pub fn window(c: Colors) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style { background: Some(c.bg.into()), text_color: Some(c.ink), ..Default::default() }
 }
 
 pub fn fill(color: Color, radius: f32) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style { background: Some(color.into()), border: border::rounded(radius), ..Default::default() }
+}
+
+/// A translucent panel: a thin light edge makes the blur read as glass.
+pub fn panel(color: Color, radius: f32) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(color.into()),
+        border: Border {
+            color: if color.a < 1.0 { alpha(Color::WHITE, 0.28) } else { Color::TRANSPARENT },
+            width: 1.0,
+            ..border::rounded(radius)
+        },
+        ..Default::default()
+    }
 }
 
 /// Hollow ring (the "paused" status mark).

@@ -240,7 +240,8 @@ impl App {
     }
 
     pub fn colors(&self) -> style::Colors {
-        style::colors(self.dark())
+        let c = style::colors(self.dark());
+        if self.glass { c.glass() } else { c }
     }
 
     fn theme(&self, _: window::Id) -> Theme {

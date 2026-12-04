@@ -7,7 +7,7 @@ use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{HWND, LPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMSBT_MAINWINDOW, DWMWCP_ROUND,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMSBT_TRANSIENTWINDOW, DWMWCP_ROUND,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
@@ -171,13 +171,14 @@ pub fn allow_any_foreground() {
     unsafe { AllowSetForegroundWindow(ASFW_ANY) };
 }
 
-/// Windows 11 Mica behind the window, with rounded corners and a title bar
-/// that matches the theme. False when the compositor refuses (Windows 10, a
-/// remote session, a driver that does not do it), and the caller keeps an
-/// opaque background instead.
+/// Windows 11 Acrylic behind the window, with rounded corners and a title bar
+/// that matches the theme. Acrylic blurs whatever is behind the window (Mica
+/// only tints with the wallpaper), which is what makes translucent panels read
+/// as frosted glass. False when the compositor refuses (Windows 10, a remote
+/// session, transparency turned off), and the caller keeps an opaque window.
 pub fn apply_backdrop(dark: bool) -> bool {
     let Some(hwnd) = own_window() else { return false };
-    let ok = set_attribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW);
+    let ok = set_attribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW);
     let _ = set_attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
     let _ = set_dark_titlebar(dark);
     ok

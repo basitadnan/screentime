@@ -4,7 +4,7 @@
 //! group), headings are real text, and the only strong colour is each app's.
 
 use iced::alignment::{Horizontal, Vertical};
-use iced::widget::{button, canvas, column, container, image, row, scrollable, space, text, toggler, Column};
+use iced::widget::{button, canvas, column, container, image, row, scrollable, space, stack, text, toggler, Column};
 use iced::{Element, Fill, Length, Padding};
 use screentime_core::config::ThemePref;
 use screentime_core::export::Format;
@@ -18,6 +18,17 @@ use crate::data::{Rows, OTHER};
 use crate::style::{self, size, Colors, DISPLAY, GAP, MARGIN, MEDIUM, SECTION, SEMIBOLD};
 
 type El<'a> = Element<'a, Msg>;
+
+/// One decoded image for the frosted backdrop, not one per frame.
+fn glass_image() -> image::Handle {
+    static HANDLE: std::sync::OnceLock<image::Handle> = std::sync::OnceLock::new();
+    HANDLE
+        .get_or_init(|| {
+            const GLASS: &[u8] = include_bytes!("../assets/glass-bg.rgba");
+            image::Handle::from_rgba(120, 210, GLASS)
+        })
+        .clone()
+}
 
 /// Rows carry their own 10 px inset (for the hover tint); everything else
 /// gets it from this, so all text starts on one edge.
@@ -36,7 +47,22 @@ pub fn view(app: &App) -> El<'_> {
         .height(Fill);
     // Wheel steps glide instead of jumping (not when Windows animations are off).
     let content = crate::smooth::smooth(content, app.motion());
-    container(column![header(app, c), content]).style(style::window(c, app.glass)).width(Fill).height(Fill).into()
+    let panel = container(column![header(app, c), content])
+        .style(style::window(c))
+        .width(Fill)
+        .height(Fill);
+    if app.glass {
+        // The DWM backdrop is too faint on a plain wallpaper to read as glass,
+        // so the frosted colour layer lives in the window. The translucent
+        // panels and title tint sit on top of it.
+        stack![
+            image(glass_image()).width(Fill).height(Fill),
+            panel
+        ]
+        .into()
+    } else {
+        panel.into()
+    }
 }
 
 /// Wrap non-row content so it lines up with the text inside rows.
@@ -94,13 +120,13 @@ fn icon<'a>(app: &App, exe: &str, name: &str, c: Colors) -> El<'a> {
     let slot = |e: El<'a>| container(e).width(28).height(28).center(28).into();
     if name == OTHER {
         let dots = text("···").size(13).font(SEMIBOLD).color(c.ink3);
-        return slot(container(dots).width(24).height(24).center(24).style(style::fill(c.surface, 7.0)).into());
+        return slot(container(dots).width(24).height(24).center(24).style(style::panel(c.surface, 7.0)).into());
     }
     match app.source.icon(exe) {
         Some(h) => slot(image(h).width(24).height(24).into()),
         None => {
             let letter: String = name.chars().next().map(|ch| ch.to_uppercase().collect()).unwrap_or_default();
-            slot(container(text(letter).size(12).font(SEMIBOLD).color(c.ink2)).width(24).height(24).center(24).style(style::fill(c.surface, 7.0)).into())
+            slot(container(text(letter).size(12).font(SEMIBOLD).color(c.ink2)).width(24).height(24).center(24).style(style::panel(c.surface, 7.0)).into())
         }
     }
 }
@@ -172,7 +198,7 @@ fn startup_prompt<'a>(c: Colors) -> El<'a> {
     )
     .padding([14, 14])
     .width(Fill)
-    .style(style::fill(c.surface, 10.0))
+    .style(style::panel(c.surface, 10.0))
     .into()
 }
 
@@ -195,7 +221,7 @@ fn banner<'a>(app: &App, c: Colors) -> Option<El<'a>> {
         )
         .padding([10, 14])
         .width(Fill)
-        .style(style::fill(c.surface, 10.0))
+        .style(style::panel(c.surface, 10.0))
         .into(),
     )
 }

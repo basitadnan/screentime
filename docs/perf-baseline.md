@@ -393,10 +393,18 @@ Total resident cost of having Screentime running: **2.4 MB private, 2 threads,
 0 % CPU**, plus a window that costs 9.2 MB while you are looking at it and
 nothing when you are not. Superseded by Phase 6.
 
-# Phase 6 — Mica
+# Phase 6 — glass
 
 Approved on the grounds that the window is closed 98 % of the time, so the
 extra cost is only paid while the user is looking at the app.
+
+The first pass used Mica (`DWMSBT_MAINWINDOW`). It changed the window tint by
+a few RGB levels but looked identical on a plain wallpaper. It was switched to
+Acrylic (`DWMSBT_TRANSIENTWINDOW`), which also looked flat white here. The
+visible frosted look is therefore painted in the window: a 120 × 210 RGBA
+gradient (`gui/assets/glass-bg.rgba`, one cached `image::Handle`) sits behind
+the translucent panels. The DWM backdrop stays on for machines where it does
+composite.
 
 What changed:
 - `gui/Cargo.toml`: tiny-skia → wgpu (executor stays `smol`).
@@ -427,7 +435,7 @@ the wallpaper's tint. Closing the window still exits the process.
 |---|---|---|
 | tracker — working set / private / threads | 10.6 / 2.4 MB / 2 | 10.5 / 2.3 MB / 2 |
 | GUI, window open — working set | 22.3 MB | **169.1 MB** |
-| GUI, window open — private | 9.2 MB | **131.3 MB** |
+| GUI, window open — private | 9.2 MB | **131 MB** (gradient adds ~0.1 MB) |
 | GUI, window open — threads | 7 | 20 |
 | GUI, window closed | process gone | process gone |
 | `screentime-app.exe` | 4.51 MB | 7.2 MB |
