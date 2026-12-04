@@ -133,8 +133,8 @@ table:
   `panic="abort"`, `strip=true` are all already set in the workspace
   `Cargo.toml`. There is nothing to add here; the profile is final.
 - **Renderer** — already tiny-skia, not wgpu. Switching is not a win to find,
-  it is a regression to avoid. The open question is only whether tiny-skia is
-  still the right call at 150 % scaling on Iris Xe (it should be).
+  it is a regression to avoid. (Answered with numbers in Phase 2 below: wgpu
+  costs 124 MB private with the window open and 94.5 MB in the tray.)
 - **SQLite cache** — `cache_size=-512` (512 KiB) is already set on both the
   writer and the read-only connections. mmap is left at SQLite's default; it
   is not enabled, and `OpenFlags` for readers is
@@ -146,6 +146,149 @@ table:
 So the realistic Phase 2 targets are narrower than the plan suggests: the
 tray-resident working set of the GUI, the 17 idle threads, and the per-launch
 colour work. The tracker itself is already at 2.3 MB private with 0 % idle CPU.
+
+# Phase 2 — RAM diet
+
+Three changes, each measured on its own. Nothing here touches the tracker's
+storage, the schema, or the release profile.
+
+## Results
+
+All numbers on the same machine and database as Phase 1. Working set is the
+page-resident figure (what occupies physical RAM); private bytes is commit.
+Both are reported because they answer different questions, and because working
+set varies by ±2 MB between runs while private bytes is steady.
+
+| | Phase 1 | Phase 2 | |
+|---|---|---|---|
+| GUI, window open — working set | 25.4 MB | 22.8–24.5 MB | −1 to −2.6 MB (noise band) |
+| GUI, window open — private | 9.6 MB | 9.4 MB | unchanged |
+| GUI, window open — threads | 21 | 15 | **−6** |
+| GUI, in tray — working set | 21.4 MB | **0.8–2.2 MB** | **−90 %** |
+| GUI, in tray — private | 5.5 MB | 5.3–5.4 MB | unchanged |
+| GUI, in tray — threads | 17 | 11–15 | −2 to −6 |
+| GUI binary | 4.51 MB | 4.56 MB | +50 KB |
+| tracker — working set | 10.1 MB | 9.3–9.4 MB | −0.7 MB |
+| tracker — private | 2.3 MB | 2.2–2.3 MB | unchanged |
+| idle CPU, both processes | 0 ms / 60 s | 0 ms / 60 s | unchanged |
+
+The one that matters is the tray row: a process that sits in the tray all day
+went from holding 21.4 MB of physical RAM to about 1 MB. The rest is detail.
+
+## 1. Give the working set back when the window closes
+
+`core/src/win.rs`: new `trim_working_set()` (`SetProcessWorkingSetSize` with
+both bounds `usize::MAX`), called from `Msg::WindowClosed` in `gui/src/app.rs`.
+
+Closing the window destroyed it and freed 4.1 MB of private bytes, but the
+pages stayed resident: 21.4 MB of working set for a process with nothing to
+draw. Trimming on close pushes them to standby:
+
+- in tray: **21.4 MB → 0.8 MB** at 5 s, 2.1–2.2 MB after a minute (the 30 s
+  refresh tick touches the database again, which is expected).
+- private bytes unchanged (5.5 → 5.4 MB): trimming moves pages out of RAM, it
+  does not uncommit them. That is exactly what we want — the memory is still
+  there when the window reopens, it is just not sitting in physical RAM.
+
+Cost: when the window is opened again the pages fault back in, a few
+milliseconds, once, on an action the user already expects to take a moment.
+
+This is the change to question if you dislike anything in this phase: it is a
+deliberate trade of ~5 ms on open for ~20 MB less resident RAM the other 99 %
+of the day. For a tray app that is not close.
+
+## 2. `smol` executor instead of `thread-pool`
+
+iced requires one of `thread-pool`, `tokio` or `smol`. The thread pool sizes
+itself to the core count and costs 6 threads and ~0.4 MB of private bytes for
+async work this app does not have:
+
+- with the window open: **21 → 15 threads**, private 10.0 → 9.4 MB.
+- in the tray: 17 → 11–15 threads (the range is the 30 s ticker's sleeper
+  thread coming and going).
+
+Safe here because nothing blocks the executor: the only `Task::perform` is a
+900 ms screenshot delay (scripted captures only), and both long waits — the
+30 s refresh ticker and the second-launch event — already run on their own
+threads (`gui/src/tray.rs`). Verified: window opens, closes, trims, reopens,
+tray icon and menu still work.
+
+Binary cost: 4.51 → 4.56 MB.
+
+## 3. No allocations on the one-second path
+
+The tracker allocated two `String`s per second for comparisons that never
+needed text:
+
+- `is_locked()` built a `String` from the input desktop's name every tick, to
+  compare it with `"Default"`.
+- `is_fullscreen()` built a `String` from the window class, to compare it with
+  `"Progman"` / `"WorkerW"`. This one only runs while you are idle, i.e.
+  exactly when a video is playing and the tracker is ticking for hours.
+
+Both now compare the wide buffer in place (`wide_eq_ascii`, with a test). No
+measurable RAM change — 30 bytes freed immediately is nothing — but the
+allocator is no longer touched 86 400 times a day, and the loop is now
+allocation-free on the common path.
+
+## The renderer question, answered with numbers
+
+Phase 1 flagged that the `gui/Cargo.toml` comment was measured on an RTX 4060
+and had to be re-measured here, on an integrated GPU. Built with `wgpu`
+instead of `tiny-skia`, everything else identical:
+
+| | tiny-skia | wgpu (Iris Xe) |
+|---|---|---|
+| window open — working set | 22.8 MB | **174.9 MB** |
+| window open — private | 9.4 MB | **124 MB** |
+| in tray — private | 5.3 MB | **94.5 MB** |
+| binary | 4.56 MB | 7.21 MB |
+| threads | 15 | 21 |
+
+wgpu costs 13× the RAM with the window open, and — the part that is easy to
+miss — it keeps 94.5 MB of private bytes in the tray even after the working set
+is trimmed, because the device and its allocator cannot be destroyed while the
+app lives. tiny-skia drops to 5.3 MB. There is no version of this where wgpu
+wins for a 460 × 800 window of flat shapes that repaints on input. Decision:
+stay on tiny-skia, and the comment in `gui/Cargo.toml` now records these
+numbers so it does not get re-litigated.
+
+## Icon colours: measured, and deliberately not cached
+
+The plan asked for the dominant colour to be cached in the database so it is
+not recomputed on every launch. Measured first, with a 40-app database:
+
+| apps in the week list | `Source::load()` |
+|---|---|
+| 1 | 25 ms |
+| 39 | 93–114 ms |
+| 39, second window open | **2 ms** |
+
+So the icon extraction and hue analysis cost ~2.3 ms per app, ~90 ms once per
+process launch, and **nothing on every later open** — the in-memory cache in
+`gui/src/data.rs` already covers that (2 ms). A persisted colour cache would
+save 90 ms, once, on the first window of a launch.
+
+Recommendation: **do not build it.** It would mean a new sidecar file (the GUI
+holds the database read-only on purpose, so writing colours into SQLite would
+need a schema migration and a second writer), plus invalidation when an app
+updates, for a one-time 90 ms that is already hidden behind window creation.
+If it ever becomes worth it, the honest place is a sidecar cache keyed by exe
+path + mtime, not a column in the tracker's database.
+
+## What is left on the table
+
+The tray process still holds 5.3 MB of private bytes and ~12 threads to show
+an icon and answer a click. That is the floor for the current design, where the
+GUI process owns the tray and stays alive after its window closes.
+
+`AGENTS.md` asks for the opposite: *"The GUI process must fully exit when the
+window is closed (the tracker keeps running and owns the tray icon)."* Done
+that way, closing the window costs 0 MB and 0 threads instead of 5.3 MB and
+~12. It is a real architectural change — the tray menu, the single-instance
+hand-off and the "start at login" path all move into the tracker — and it is
+the one item in this phase that needs your call rather than my judgement.
+
 
 ## Reproduction
 
