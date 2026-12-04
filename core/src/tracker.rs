@@ -146,7 +146,11 @@ impl Tracker {
     fn split_at_midnight(&mut self) {
         while let Some(cur) = &mut self.open {
             let boundary = (self.day_end)(cur.start);
-            if cur.end <= boundary {
+            // `boundary <= start` happens when the clock or time zone moved
+            // back: splitting there would make the head empty and the tail
+            // longer than the time actually counted. Leave it whole; the next
+            // tick splits it at the new boundary.
+            if boundary <= cur.start || cur.end <= boundary {
                 break;
             }
             // The head keeps the row id: it is the part already on disk.
@@ -295,6 +299,33 @@ mod tests {
         t.tick(&at(T0 + 100, 1));
         t.tick(&at(T0, 1));
         assert_eq!(all(&t), vec![(1, T0, T0 + 1), (1, T0 + 100, T0 + 101)]);
+    }
+
+    /// A time zone or clock change moves the local midnight under an open
+    /// session. The split must never invent or lose time.
+    #[test]
+    fn a_moved_midnight_never_inverts_a_session() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        static SHIFT: AtomicI64 = AtomicI64::new(0);
+        fn shifted(ts: i64) -> i64 {
+            utc_day_end(ts) + SHIFT.load(Ordering::Relaxed)
+        }
+
+        let mut t = Tracker::new(shifted);
+        let start = 20_000 * DAY + DAY - 5; // 5 s before UTC midnight
+        for i in 0..10 {
+            t.tick(&at(start + i, 7));
+        }
+        // The boundary moves an hour back, i.e. it is now behind the session.
+        SHIFT.store(-3600, Ordering::Relaxed);
+        for i in 10..20 {
+            t.tick(&at(start + i, 7));
+        }
+        SHIFT.store(0, Ordering::Relaxed);
+
+        let raw: Vec<_> = t.recent.iter().chain(t.pending()).chain(t.open_session()).collect();
+        assert!(raw.iter().all(|s| s.end >= s.start), "{raw:?}");
+        assert_eq!(raw.iter().map(|s| s.secs()).sum::<i64>(), 20, "{raw:?}");
     }
 
     #[test]
