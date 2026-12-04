@@ -25,7 +25,8 @@ use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateMutexW, GetCurrentProcess, OpenEventW, OpenMutexW, OpenProcess,
     ProcessPowerThrottling, QueryFullProcessImageNameW, SetEvent, SetPriorityClass,
-    SetProcessInformation, WaitForSingleObject, BELOW_NORMAL_PRIORITY_CLASS,
+    SetProcessInformation, SetProcessWorkingSetSize, WaitForSingleObject,
+    BELOW_NORMAL_PRIORITY_CLASS,
     PROCESS_NAME_WIN32, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
     PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
     PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -60,6 +61,16 @@ pub(crate) fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
 pub(crate) fn from_wide(buf: &[u16]) -> String {
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     OsString::from_wide(&buf[..end]).to_string_lossy().into_owned()
+}
+
+/// Compare a wide buffer with an ASCII literal, ignoring case, without
+/// allocating. For the once-a-second path, where a `String` per tick is pure
+/// waste: the tracker runs for days and never needs these as text.
+fn wide_eq_ascii(buf: &[u16], want: &str) -> bool {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let got = &buf[..end];
+    got.len() == want.len()
+        && got.iter().zip(want.bytes()).all(|(&a, b)| a < 0x80 && (a as u8).eq_ignore_ascii_case(&b))
 }
 
 /// Owned kernel handle, closed on drop.
@@ -265,7 +276,7 @@ pub fn is_locked() -> bool {
             &mut needed,
         );
         CloseDesktop(desk);
-        ok != 0 && !from_wide(&buf).eq_ignore_ascii_case("Default")
+        ok != 0 && !wide_eq_ascii(&buf, "Default")
     }
 }
 
@@ -277,8 +288,8 @@ pub fn is_fullscreen(Window(hwnd): Window) -> bool {
         }
         let mut cls = [0u16; 32];
         let n = GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32);
-        let cls = from_wide(&cls[..n.max(0) as usize]);
-        if cls == "Progman" || cls == "WorkerW" {
+        let cls = &cls[..n.max(0) as usize];
+        if wide_eq_ascii(cls, "Progman") || wide_eq_ascii(cls, "WorkerW") {
             return false;
         }
         let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
@@ -433,6 +444,19 @@ pub fn make_process_frugal() {
     }
 }
 
+/// Hand the process's resident pages back to Windows.
+///
+/// With no window open the app only waits for a tray click, so the heap and
+/// the font/renderer pages it freed on close are dead weight in RAM. Passing
+/// `usize::MAX` for both bounds is the documented way to say "trim now"; the
+/// pages go to standby and fault back in on the next frame, which costs a few
+/// milliseconds once, on an action the user already expects to take a moment.
+pub fn trim_working_set() {
+    unsafe {
+        SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
 // ----------------------------------------------------------------- startup
 
 /// Register `command` to run at login (HKCU Run key, current user only).
@@ -492,6 +516,19 @@ fn win32_result(rc: u32) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_compare_needs_no_string() {
+        let with_nul = [b'D' as u16, b'e' as u16, b'F' as u16, b'a' as u16, b'u' as u16, b'l' as u16, b't' as u16, 0];
+        assert!(wide_eq_ascii(&with_nul, "Default"));
+        assert!(wide_eq_ascii(&with_nul, "default"));
+        // Truncated by the caller (GetClassNameW gives no NUL) still works.
+        assert!(wide_eq_ascii(&with_nul[..7], "DEFAULT"));
+        assert!(!wide_eq_ascii(&with_nul, "Defaul"));
+        assert!(!wide_eq_ascii(&with_nul, "Default2"));
+        // A non-ASCII unit never matches, even when its low byte looks right.
+        assert!(!wide_eq_ascii(&[b'd' as u16, 0x00E9], "de"));
+    }
 
     #[test]
     fn real_executables_get_friendly_names() {

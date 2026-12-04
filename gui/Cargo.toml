@@ -13,12 +13,21 @@ path = "src/main.rs"
 [dependencies]
 screentime-core.workspace = true
 chrono.workspace = true
-# Renderer: tiny-skia (CPU) on purpose. Measured on this machine with the
-# window open: tiny-skia 26 MB working set / 8 MB private, wgpu (RTX 4060)
-# 195 MB / 244 MB, equally crisp at 125/150/200 %. A tray app that is open all
-# day should not hold ~200 MB or wake the discrete GPU to draw a few bars, and
-# it only repaints on input or every 30 s. Re-enable "wgpu" to compare again.
-iced = { version = "0.14", default-features = false, features = ["tiny-skia", "crisp", "thread-pool", "canvas", "image-without-codecs", "advanced"] }
+# Renderer: tiny-skia (CPU) on purpose. Re-measured on an integrated GPU
+# (Iris Xe, Win11 22621, 150 %) with the window open: tiny-skia 22.8 MB working
+# set / 9.4 MB private, wgpu 174.9 MB / 124 MB — and wgpu keeps 94.5 MB of
+# private bytes in the tray after the window closes, because the device cannot
+# be destroyed while the app lives, against 5.5 MB for tiny-skia. Equally crisp
+# at 125/150/200 %. A tray app open all day should not hold a GPU device to
+# draw a few bars, and it only repaints on input or every 30 s.
+#
+# Executor: "smol" instead of "thread-pool". iced needs one of the two; the
+# thread pool costs 6 extra threads (21 vs 15 with the window open, 17 vs 11 in
+# the tray) and ~0.4 MB of private bytes, for work this app does not have: the
+# only async task is a screenshot delay, and both long waits (the 30 s refresh
+# ticker and the second-launch event) already use their own threads. Re-enable
+# "wgpu" or "thread-pool" to compare again.
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "crisp", "smol", "canvas", "image-without-codecs", "advanced"] }
 tray-icon = { version = "0.26", default-features = false }
 
 [build-dependencies]

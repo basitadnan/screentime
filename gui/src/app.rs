@@ -414,6 +414,9 @@ impl App {
                     self.window = None;
                     self.reveal_at = None;
                     self.focus_at = None;
+                    // Nothing left to draw: hand the freed pages back now
+                    // instead of sitting in the tray holding them.
+                    win::trim_working_set();
                 }
             }
             Msg::Refresh => self.refresh(),
