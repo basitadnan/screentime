@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use chrono::NaiveDate;
 use iced::keyboard::{self, key::Named, Key};
 use iced::futures::{channel::mpsc::Sender, SinkExt, Stream};
-use iced::{stream, window, Point, Size, Subscription, Task, Theme};
+use iced::{stream, window, Color, Point, Size, Subscription, Task, Theme};
 use screentime_core::config::{Config, ThemePref, IDLE_CHOICES};
 use screentime_core::export::Format;
 use screentime_core::{store, win, win_ui};
@@ -92,6 +92,9 @@ impl Shot {
 
 pub struct App {
     pub window: Option<window::Id>,
+    /// Windows 11 Mica is showing behind us, so the window paints a tint
+    /// instead of a solid colour. False everywhere else.
+    pub glass: bool,
     pub screen: Screen,
     pub config: Config,
     pub startup_on: bool,
@@ -117,6 +120,14 @@ pub fn run() -> iced::Result {
     let mut d = iced::daemon(App::boot, App::update, App::view)
         .title(App::title)
         .theme(App::theme)
+        .style(|_, theme: &Theme| {
+            // Clear the swapchain to transparency so DWM can composite Mica
+            // behind the tinted window container. Without Mica the container
+            // still paints the solid palette colour.
+            let mut style = iced::theme::Base::base(theme);
+            style.background_color = Color::TRANSPARENT;
+            style
+        })
         .subscription(App::subscription)
         .scale_factor(App::scale_factor)
         .default_font(style::TEXT)
@@ -193,6 +204,7 @@ impl App {
         let config = Config::load();
         let mut app = App {
             window: None,
+            glass: false,
             screen: Screen::Today,
             startup_on: win::get_startup().is_some(),
             system_dark: win_ui::system_dark_mode(),
@@ -350,6 +362,10 @@ impl App {
             min_size: Some(Size::new(400.0, 560.0)),
             icon: window::icon::from_rgba(screentime_core::logo::render(64), 64, 64).ok(),
             exit_on_close_request: true,
+            // Lets the Mica backdrop show through. With nothing behind it the
+            // tint in `style::window` still reads as a solid window, so this
+            // costs nothing when the compositor says no.
+            transparent: true,
             ..window::Settings::default()
         });
         self.window = Some(id);
@@ -380,6 +396,9 @@ impl App {
     fn update(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::WindowOpened(id) => {
+                // Ask for the backdrop once the window exists. Screenshots
+                // stay opaque: a capture with alpha in it is unreadable.
+                self.glass = self.capture.is_none() && win_ui::apply_backdrop(self.dark());
                 if self.capture.is_some() {
                     return window::scale_factor(id).map(Msg::CaptureScale);
                 }
@@ -451,6 +470,10 @@ impl App {
             Msg::SetTheme(t) => {
                 self.config.theme = t;
                 self.save_config();
+                // The title bar is drawn by Windows; the backdrop is not.
+                if self.glass {
+                    win_ui::set_dark_titlebar(self.dark());
+                }
             }
             Msg::Export(f) => self.export_note = Some(self.export(f)),
             Msg::Reveal => {

@@ -116,8 +116,11 @@ pub const fn alpha(c: Color, a: f32) -> Color {
 
 // ------------------------------------------------------------------ styles
 
-pub fn window(c: Colors) -> impl Fn(&Theme) -> container::Style {
-    move |_| container::Style { background: Some(c.bg.into()), text_color: Some(c.ink), ..Default::default() }
+/// The window itself. Over a Mica backdrop the background is a tint, so the
+/// blurred wallpaper shows through; without one it stays opaque.
+pub fn window(c: Colors, glass: bool) -> impl Fn(&Theme) -> container::Style {
+    let bg = if glass { alpha(c.bg, if c.dark { 0.66 } else { 0.72 }) } else { c.bg };
+    move |_| container::Style { background: Some(bg.into()), text_color: Some(c.ink), ..Default::default() }
 }
 
 pub fn fill(color: Color, radius: f32) -> impl Fn(&Theme) -> container::Style {

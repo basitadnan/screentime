@@ -4,6 +4,11 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr::null_mut;
 
+use windows_sys::Win32::Foundation::{HWND, LPARAM};
+use windows_sys::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMSBT_MAINWINDOW, DWMWCP_ROUND,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
     BI_RGB, DIB_RGB_COLORS, HBITMAP,
@@ -13,9 +18,11 @@ use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegGetValueW, RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER,
     KEY_NOTIFY, KEY_READ, REG_NOTIFY_CHANGE_LAST_SET, RRF_RT_REG_DWORD,
 };
+use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::Shell::{FOLDERID_Downloads, SHDefExtractIconW, SHGetKnownFolderPath};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, DestroyIcon, GetIconInfo, HICON, ICONINFO,
+    AllowSetForegroundWindow, DestroyIcon, EnumWindows, GetClassNameW, GetIconInfo,
+    GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible, HICON, ICONINFO,
 };
 
 use crate::win::{from_wide, wide};
@@ -162,6 +169,65 @@ pub fn watch_theme(on_change: impl Fn() + Send + 'static) {
 pub fn allow_any_foreground() {
     const ASFW_ANY: u32 = u32::MAX;
     unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+}
+
+/// Windows 11 Mica behind the window, with rounded corners and a title bar
+/// that matches the theme. False when the compositor refuses (Windows 10, a
+/// remote session, a driver that does not do it), and the caller keeps an
+/// opaque background instead.
+pub fn apply_backdrop(dark: bool) -> bool {
+    let Some(hwnd) = own_window() else { return false };
+    let ok = set_attribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW);
+    let _ = set_attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
+    let _ = set_dark_titlebar(dark);
+    ok
+}
+
+/// The title bar is drawn by Windows, not by us, so it has to be told.
+pub fn set_dark_titlebar(dark: bool) -> bool {
+    match own_window() {
+        Some(hwnd) => set_attribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, i32::from(dark)),
+        None => false,
+    }
+}
+
+fn set_attribute(hwnd: HWND, attribute: i32, value: i32) -> bool {
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            attribute as u32,
+            &value as *const i32 as *const c_void,
+            size_of::<i32>() as u32,
+        ) == 0
+    }
+}
+
+/// Our own top-level window. iced 0.14 does not hand out the handle, so the
+/// only way to reach it is to look for a visible winit window of this process.
+/// winit 0.30 registers it under the plain Windows class "Window Class"; its
+/// hidden helper windows share the process but have no title.
+fn own_window() -> Option<HWND> {
+    struct Find {
+        pid: u32,
+        found: HWND,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> i32 {
+        let f = &mut *(lp as *mut Find);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == f.pid && IsWindowVisible(hwnd) != 0 {
+            let mut cls = [0u16; 32];
+            let n = GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32);
+            if from_wide(&cls[..n.max(0) as usize]) == "Window Class" && GetWindowTextLengthW(hwnd) > 0 {
+                f.found = hwnd;
+                return 0; // stop
+            }
+        }
+        1
+    }
+    let mut f = Find { pid: unsafe { GetCurrentProcessId() }, found: null_mut() };
+    unsafe { EnumWindows(Some(cb), &mut f as *mut Find as LPARAM) };
+    (!f.found.is_null()).then_some(f.found)
 }
 
 #[cfg(test)]

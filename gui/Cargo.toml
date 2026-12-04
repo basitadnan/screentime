@@ -13,21 +13,19 @@ path = "src/main.rs"
 [dependencies]
 screentime-core.workspace = true
 chrono.workspace = true
-# Renderer: tiny-skia (CPU) on purpose. Re-measured on an integrated GPU
-# (Iris Xe, Win11 22621, 150 %) with the window open: tiny-skia 22.8 MB working
-# set / 9.4 MB private, wgpu 174.9 MB / 124 MB — and wgpu keeps 94.5 MB of
-# private bytes in the tray after the window closes, because the device cannot
-# be destroyed while the app lives, against 5.5 MB for tiny-skia. Equally crisp
-# at 125/150/200 %. A tray app open all day should not hold a GPU device to
-# draw a few bars, and it only repaints on input or every 30 s.
+# Renderer: wgpu, for the Mica backdrop only. A DWM backdrop shows through a
+# window whose client area has alpha, and alpha needs a presentation path that
+# preserves it: tiny-skia draws through softbuffer/GDI, which does not, so the
+# window would be opaque and the backdrop invisible.
 #
-# Executor: "smol" instead of "thread-pool". iced needs one of the two; the
-# thread pool costs 6 extra threads (21 vs 15 with the window open, 17 vs 11 in
-# the tray) and ~0.4 MB of private bytes, for work this app does not have: the
-# only async task is a screenshot delay, and both long waits (the 30 s refresh
-# ticker and the second-launch event) already use their own threads. Re-enable
-# "wgpu" or "thread-pool" to compare again.
-iced = { version = "0.14", default-features = false, features = ["tiny-skia", "crisp", "smol", "canvas", "image-without-codecs", "advanced"] }
+# The cost, measured on an integrated GPU (Iris Xe, Win11 22621, 150 %): wgpu
+# 174.9 MB working set / 124 MB private with the window open, against 22.8 /
+# 9.4 for tiny-skia. That price is paid only while the window is open — the
+# process exits when it closes and the tracker (2.4 MB) is what runs all day —
+# which is the trade that bought the glass.
+#
+# Executor: "smol" instead of "thread-pool" (6 fewer threads, ~0.4 MB less).
+iced = { version = "0.14", default-features = false, features = ["wgpu", "crisp", "smol", "canvas", "image-without-codecs", "advanced"] }
 
 [build-dependencies]
 embed-resource = "3"

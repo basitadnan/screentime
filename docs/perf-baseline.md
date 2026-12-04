@@ -39,10 +39,10 @@ re-measured here, on an integrated GPU.
 
 ## Renderer
 
-`gui/Cargo.toml` uses **tiny-skia** (CPU rasteriser) with
-`default-features = false`, plus `crisp`, `thread-pool`, `canvas`,
-`image-without-codecs`, `advanced`. wgpu is not compiled in. The tracker and
-CLI link no UI crates at all.
+`gui/Cargo.toml` uses **wgpu** with `default-features = false`, plus `crisp`,
+`smol`, `canvas`, `image-without-codecs`, `advanced`. Phase 2 shipped tiny-skia
+and kept it for the memory figures below; Phase 6 switched to wgpu to get a
+Windows 11 Mica backdrop. The tracker and CLI link no UI crates at all.
 
 ## Binaries
 
@@ -50,7 +50,7 @@ CLI link no UI crates at all.
 |---|---|---|
 | `screentime-tracker.exe` | 1.18 MB | windowless tracker, no UI crates |
 | `screentime.exe` | 1.31 MB | CLI (+ can run the tracker) |
-| `screentime-app.exe` | 4.51 MB | GUI, tiny-skia, bundled fonts and icons |
+| `screentime-app.exe` | 7.2 MB | GUI, wgpu, bundled fonts and icons (4.51 MB on tiny-skia) |
 
 For reference the release ships one file (`Screentime.exe` = the app, which
 also runs the tracker via `--tracker`).
@@ -367,9 +367,9 @@ blocked by the renderer. In order:
   against 9.2 MB for the whole app today. Turning on Mica would multiply the
   app's memory by ~13 to add a blur behind a 460 × 800 panel.
 
-  Recommendation: keep tiny-skia and no Mica. If the glass look matters more
-  than the memory, the honest way is wgpu + Mica as an opt-in build, and that
-  is a different product decision, not a polish pass.
+  Recommendation at the time: keep tiny-skia. **Superseded in Phase 6** — the
+  user accepted the cost because the window is closed 98 % of the time, so the
+  trade is paid only while the window is actually open.
 
 # Phase 5 — final numbers
 
@@ -391,7 +391,49 @@ Same machine, same method as Phase 1, shipping build:
 
 Total resident cost of having Screentime running: **2.4 MB private, 2 threads,
 0 % CPU**, plus a window that costs 9.2 MB while you are looking at it and
-nothing when you are not.
+nothing when you are not. Superseded by Phase 6.
+
+# Phase 6 — Mica
+
+Approved on the grounds that the window is closed 98 % of the time, so the
+extra cost is only paid while the user is looking at the app.
+
+What changed:
+- `gui/Cargo.toml`: tiny-skia → wgpu (executor stays `smol`).
+- `core/src/win_ui.rs`: `apply_backdrop` sets `DWMWA_SYSTEMBACKDROP_TYPE =
+  DWMSBT_MAINWINDOW`, `DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND` and
+  `DWMWA_USE_IMMERSIVE_DARK_MODE`; `own_window()` enumerates this process's
+  top-level windows. winit 0.30 registers the app under the stock class
+  `"Window Class"`, not `"winit window"` — the first lookup returned nothing
+  and all three DWM attributes stayed at 0.
+- `gui/src/app.rs`: `transparent: true` on `window::Settings`; `Daemon::style`
+  clears the swapchain to `Color::TRANSPARENT`. Without that override iced
+  clears to the opaque palette background, so the 0.72-alpha tint in
+  `style::window` collapsed straight back to the same flat colour. `glass`
+  is set from the result of `apply_backdrop` on `WindowOpened`, and the dark
+  title bar is re-applied on a theme change. Scripted captures force
+  `glass = false` so their PNGs stay opaque.
+- `gui/src/style.rs`: the window paints `alpha(c.bg, 0.66)` in dark mode and
+  `alpha(c.bg, 0.72)` in light mode when the backdrop is active.
+
+Verified by reading back the DWM attributes and sampling real desktop pixels,
+not just by checking `HRESULT`: `SYSTEMBACKDROP=2`, `CORNER=2`,
+`DARK_TITLEBAR=1` in dark mode. The light window background changed from an
+opaque `#F4F3F0` to `#FFFFFF` (Mica over a light wallpaper); the dark window
+changed from an opaque `#181716` to `#1C1C1C`, with a sampled `#1C2126` showing
+the wallpaper's tint. Closing the window still exits the process.
+
+| | Phase 5 (tiny-skia) | Phase 6 (wgpu + Mica) |
+|---|---|---|
+| tracker — working set / private / threads | 10.6 / 2.4 MB / 2 | 10.5 / 2.3 MB / 2 |
+| GUI, window open — working set | 22.3 MB | **169.1 MB** |
+| GUI, window open — private | 9.2 MB | **131.3 MB** |
+| GUI, window open — threads | 7 | 20 |
+| GUI, window closed | process gone | process gone |
+| `screentime-app.exe` | 4.51 MB | 7.2 MB |
+
+The idle cost is unchanged. The price of the glass is ~129 MB of private
+memory **only while the window is open**, which is the trade the user chose.
 
 Tests 55 pass, clippy clean. `docs/accuracy.md` has the audit.
 

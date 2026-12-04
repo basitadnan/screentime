@@ -56,8 +56,8 @@ Measured on Windows 11 while tracking normal use:
 
 | | |
 |---|---|
-| Memory | 2.4 MB while it runs in the background |
-| Memory, window open | 9.2 MB (only while you are looking at it) |
+| Memory | 2.3 MB while it runs in the background |
+| Memory, window open | 131 MB (only while you are looking at it; pays for the Windows 11 Mica backdrop) |
 | CPU | ~0% |
 | Threads | 2 |
 | Network | none (0 connections) |

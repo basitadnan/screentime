@@ -36,7 +36,7 @@ pub fn view(app: &App) -> El<'_> {
         .height(Fill);
     // Wheel steps glide instead of jumping (not when Windows animations are off).
     let content = crate::smooth::smooth(content, app.motion());
-    container(column![header(app, c), content]).style(style::window(c)).width(Fill).height(Fill).into()
+    container(column![header(app, c), content]).style(style::window(c, app.glass)).width(Fill).height(Fill).into()
 }
 
 /// Wrap non-row content so it lines up with the text inside rows.
