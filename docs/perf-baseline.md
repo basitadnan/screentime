@@ -445,3 +445,49 @@ memory **only while the window is open**, which is the trade the user chose.
 
 Tests 55 pass, clippy clean. `docs/accuracy.md` has the audit.
 
+# Phase 7 — real Windows glass (Acrylic)
+
+The user rejected the painted frosted gradient: glass has to blur **what is
+actually behind the window** — wallpaper or other windows — not fake its own
+background. The painted `glass-bg.rgba` layer was removed entirely, and the
+fake canvas blobs went with it. What remains is the real DWM blur:
+
+- `core/src/win_ui.rs`: `apply_backdrop` now sets
+  `DWMWA_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW` (Acrylic). The app is
+  borderless (`decorations: false`) with a custom title bar
+  (`window::drag`, minimize, maximize, close) and edge/corner resize grips
+  (`window::drag_resize`) so moving and resizing still work.
+- `gui/src/app.rs`: the swapchain clear stays `Color::TRANSPARENT` — this is
+  the part that actually lets the DWM blur show. Without it Acrylic reads as
+  flat, because iced would clear to an opaque colour on top of the backdrop.
+- `core/src/config.rs`: the setting is `glass = true` (off by default); the
+  old `backdrop` key is still read so existing configs keep working.
+- Embedded font and the reveal/focus animations are gone; the app uses
+  `Segoe UI Variable` and has no continuous animations.
+
+Verified visually: with `glass = true` the window shows a genuine blur of the
+wallpaper behind it, in both themes (captured over the live desktop, see
+`target/cap/final/glass-light-today.png` / `glass-dark-today.png`).
+
+Measured, same machine and method (window open, idle for 60 s):
+
+| | glass off | glass on (Acrylic) |
+|---|---|---|
+| GUI private bytes | 133.7 MB | **135.5 MB** |
+| GUI working set | 171.9 MB | 177.9 MB |
+| GUI idle CPU | 0.05 % | 0.03 % |
+
+The blur is composited by DWM outside the process, so enabling it costs about
+**2 MB of private bytes and 0 % CPU**. The 131 → 135 MB difference versus
+Phase 6 is the same wgpu renderer; the fake gradient layer it replaced is
+gone.
+
+Re-measured once more on the release build (`cargo build --release`, window
+just opened, glass on, untouched for 60 s): **130.2 MB private / 167.8 MB
+working set, 0.03 % CPU, 17 threads**. That is the same renderer reading a few
+MB lower than the 135.5 MB capture above, which was taken with the window
+focused during the screenshot run. The first few seconds after launch sit
+higher (131.7 MB private at 5 s) while the GPU pipeline warms up, then settle.
+Treat "about 130 MB while the window is open" as the number to quote; it is
+not a floor, and it varies with wallpaper blur area, theme and window size.
+
