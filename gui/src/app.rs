@@ -4,7 +4,7 @@
 //! owns the tray icon and starts this exe when it is clicked.
 
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chrono::NaiveDate;
 use iced::keyboard::{self, key::Named, Key};
@@ -18,10 +18,6 @@ use crate::data::{Rows, Snapshot, Source};
 use crate::{style, views};
 
 pub const WINDOW_SIZE: Size = Size::new(460.0, 800.0);
-/// The dial sweeps to "now" once, when the window opens.
-const REVEAL: Duration = Duration::from_millis(420);
-/// Focusing an app fades the others: a fast, interruptible response.
-const FOCUS_FADE: Duration = Duration::from_millis(160);
 const TRACKER_EXE: &str = "screentime-tracker.exe";
 /// Run this exe as the windowless tracker instead of the window.
 pub const TRACKER_ARG: &str = "--tracker";
@@ -40,7 +36,6 @@ pub enum Msg {
     /// A second launch asked for the window.
     Raise,
     Refresh,
-    Frame,
     Show(Screen),
     SelectDay(Option<NaiveDate>),
     /// Highlight one app on the dial (by display name), or none.
@@ -52,6 +47,20 @@ pub enum Msg {
     SetPaused(bool),
     IdleStep(i32),
     SetTheme(ThemePref),
+    SetGlass(bool),
+    /// The desktop widget on/off.
+    SetWidget(bool),
+    /// Drag the desktop widget.
+    WidgetDrag,
+    /// Every couple of seconds while the widget is open: keep it pinned to
+    /// the bottom of the z-order and remember its position after a drag.
+    WidgetTick,
+    /// Borderless window controls.
+    Drag,
+    Resize(window::Direction),
+    Minimize,
+    Maximize,
+    Close,
     Export(Format),
     Reveal,
     StartTracker,
@@ -92,9 +101,8 @@ impl Shot {
 
 pub struct App {
     pub window: Option<window::Id>,
-    /// Windows 11 Mica is showing behind us, so the window paints a tint
-    /// instead of a solid colour. False everywhere else.
-    pub glass: bool,
+    /// The desktop widget's window, when it is on.
+    pub widget: Option<window::Id>,
     pub screen: Screen,
     pub config: Config,
     pub startup_on: bool,
@@ -102,13 +110,10 @@ pub struct App {
     pub tracker_running: bool,
     pub snap: Snapshot,
     pub selected: Option<NaiveDate>,
-    /// The app highlighted on today's dial, and the one before it (for the fade).
+    /// The app highlighted on today's dial.
     pub focus: Option<String>,
-    pub focus_prev: Option<String>,
     pub source: Source,
     pub export_note: Option<Result<PathBuf, String>>,
-    focus_at: Option<Instant>,
-    reveal_at: Option<Instant>,
     /// Extra zoom on top of Windows scaling (`SCREENTIME_ZOOM`, for recordings).
     zoom: f32,
     scale: f32,
@@ -117,24 +122,19 @@ pub struct App {
 }
 
 pub fn run() -> iced::Result {
-    let mut d = iced::daemon(App::boot, App::update, App::view)
+    let d = iced::daemon(App::boot, App::update, App::view)
         .title(App::title)
         .theme(App::theme)
         .style(|_, theme: &Theme| {
-            // Clear the swapchain to transparency so DWM can composite Mica
-            // behind the tinted window container. Without Mica the container
-            // still paints the solid palette colour.
+            // The swapchain must be transparent for DWM's Acrylic backdrop
+            // to show through; the window paints its own tint on top.
             let mut style = iced::theme::Base::base(theme);
             style.background_color = Color::TRANSPARENT;
             style
         })
         .subscription(App::subscription)
         .scale_factor(App::scale_factor)
-        .default_font(style::TEXT)
         .antialiasing(true);
-    for f in style::FONT_FILES {
-        d = d.font(f);
-    }
     d.run()
 }
 
@@ -204,7 +204,7 @@ impl App {
         let config = Config::load();
         let mut app = App {
             window: None,
-            glass: false,
+            widget: None,
             screen: Screen::Today,
             startup_on: win::get_startup().is_some(),
             system_dark: win_ui::system_dark_mode(),
@@ -212,11 +212,8 @@ impl App {
             snap: Snapshot::default(),
             selected: None,
             focus: None,
-            focus_prev: None,
             source: Source::new(),
             export_note: None,
-            focus_at: None,
-            reveal_at: None,
             zoom: std::env::var("SCREENTIME_ZOOM").ok().and_then(|z| z.parse().ok()).filter(|z: &f32| (0.5..=3.0).contains(z)).unwrap_or(1.0),
             scale: 1.0,
             dark_override: None,
@@ -224,11 +221,22 @@ impl App {
             config,
         };
         let task = app.open_window();
+        // The widget opens with the app, off-screen chrome and all, unless a
+        // scripted capture is running.
+        let task = if app.config.widget && app.capture.is_none() {
+            task.chain(app.open_widget())
+        } else {
+            task
+        };
         (app, task)
     }
 
-    fn title(&self, _: window::Id) -> String {
-        "Screentime".into()
+    fn title(&self, id: window::Id) -> String {
+        if self.widget == Some(id) {
+            win_ui::WIDGET_TITLE.into()
+        } else {
+            win_ui::APP_TITLE.into()
+        }
     }
 
     pub fn dark(&self) -> bool {
@@ -241,7 +249,7 @@ impl App {
 
     pub fn colors(&self) -> style::Colors {
         let c = style::colors(self.dark());
-        if self.glass { c.glass() } else { c }
+        if self.config.glass { c.glass() } else { c }
     }
 
     fn theme(&self, _: window::Id) -> Theme {
@@ -252,35 +260,8 @@ impl App {
         self.scale * self.zoom
     }
 
-    /// The dial's opening sweep, 0..=1.
-    pub fn reveal(&self) -> f32 {
-        self.reveal_at.map_or(1.0, |t| (t.elapsed().as_secs_f32() / REVEAL.as_secs_f32()).min(1.0))
-    }
-
-    /// The focus fade, 0..=1.
-    pub fn focus_t(&self) -> f32 {
-        self.focus_at.map_or(1.0, |t| (t.elapsed().as_secs_f32() / FOCUS_FADE.as_secs_f32()).min(1.0))
-    }
-
-    /// Motion only when Windows animation effects are on (the platform's
-    /// reduced-motion setting), and never in scripted captures. Without it,
-    /// the dial and the focus change appear in their final state at once.
-    pub fn motion(&self) -> bool {
-        self.capture.is_none() && win_ui::animations_enabled()
-    }
-
-    fn animating(&self) -> bool {
-        self.reveal_at.is_some() || self.focus_at.is_some()
-    }
-
     fn set_focus(&mut self, focus: Option<String>) {
-        if focus == self.focus {
-            return;
-        }
-        self.focus_prev = std::mem::replace(&mut self.focus, focus);
-        if self.motion() {
-            self.focus_at = Some(Instant::now());
-        }
+        self.focus = focus;
     }
 
     /// Today's list, in the order it is shown, for arrow-key focus.
@@ -346,9 +327,6 @@ impl App {
             return window::minimize(id, false).chain(window::gain_focus(id));
         }
         self.refresh();
-        if self.motion() {
-            self.reveal_at = Some(Instant::now());
-        }
         // `SCREENTIME_WINDOW_AT=x,y` places the window (used for recordings).
         let position = std::env::var("SCREENTIME_WINDOW_AT")
             .ok()
@@ -363,14 +341,39 @@ impl App {
             min_size: Some(Size::new(400.0, 560.0)),
             icon: window::icon::from_rgba(screentime_core::logo::render(64), 64, 64).ok(),
             exit_on_close_request: true,
-            // Lets the Mica backdrop show through. With nothing behind it the
-            // tint in `style::window` still reads as a solid window, so this
-            // costs nothing when the compositor says no.
+            // We draw our own title bar so its colour can match the glass.
+            decorations: false,
             transparent: true,
             ..window::Settings::default()
         });
         self.window = Some(id);
         open.map(Msg::WindowOpened)
+    }
+
+    /// The desktop widget: a small borderless glass tile. The window opens at
+    /// the system's default spot and is moved to the saved position (and
+    /// pinned behind everything) as soon as it exists.
+    fn open_widget(&mut self) -> Task<Msg> {
+        if self.widget.is_some() {
+            return Task::none();
+        }
+        let (id, open) = window::open(window::Settings {
+            size: Size::new(240.0, 240.0),
+            resizable: false,
+            minimizable: false,
+            decorations: false,
+            transparent: true,
+            // Alt-F4 must not remove it; turning it off in Settings does.
+            exit_on_close_request: false,
+            ..window::Settings::default()
+        });
+        self.widget = Some(id);
+        open.map(Msg::WindowOpened)
+    }
+
+    fn close_widget(&mut self) -> Task<Msg> {
+        let Some(id) = self.widget.take() else { return Task::none() };
+        window::close(id)
     }
 
     fn save_config(&mut self) {
@@ -397,31 +400,65 @@ impl App {
     fn update(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::WindowOpened(id) => {
-                // Ask for the backdrop once the window exists. Screenshots
-                // stay opaque: a capture with alpha in it is unreadable.
-                self.glass = self.capture.is_none() && win_ui::apply_backdrop(self.dark());
-                if self.capture.is_some() {
+                // Real DWM glass is opt-in and off by default.
+                if self.capture.is_none() && self.config.glass && self.window == Some(id) {
+                    win_ui::apply_backdrop(self.dark());
+                }
+                if self.capture.is_none() && self.widget == Some(id) {
+                    win_ui::pin_widget(self.config.glass, self.dark());
+                    let (x, y) = if self.config.widget_pos == (0, 0) {
+                        win_ui::default_widget_pos()
+                    } else {
+                        self.config.widget_pos
+                    };
+                    win_ui::move_widget(x, y);
+                }
+                if self.capture.is_some() && self.window == Some(id) {
                     return window::scale_factor(id).map(Msg::CaptureScale);
                 }
             }
             Msg::WindowClosed(id) => {
+                if self.widget == Some(id) {
+                    self.widget = None;
+                }
                 if self.window == Some(id) {
                     self.window = None;
-                    self.reveal_at = None;
-                    self.focus_at = None;
-                    // The tracker keeps running and owns the tray icon; this
-                    // process has nothing left to do.
+                    // The tracker keeps running and owns the tray icon. With
+                    // the widget on, this process still has work to do: the
+                    // widget stays on the desktop without the main window.
+                    if self.widget.is_none() {
+                        return iced::exit();
+                    }
+                }
+                if self.window.is_none() && self.widget.is_none() {
                     return iced::exit();
                 }
             }
             Msg::Refresh => self.refresh(),
             Msg::Raise => return self.open_window(),
-            Msg::Frame => {
-                if self.reveal() >= 1.0 {
-                    self.reveal_at = None;
+            Msg::Drag => {
+                if let Some(id) = self.window {
+                    return window::drag(id);
                 }
-                if self.focus_t() >= 1.0 {
-                    self.focus_at = None;
+            }
+            Msg::Resize(direction) => {
+                if let Some(id) = self.window {
+                    return window::drag_resize(id, direction);
+                }
+            }
+            Msg::Minimize => {
+                if let Some(id) = self.window {
+                    return window::minimize(id, true);
+                }
+            }
+            Msg::Maximize => {
+                if let Some(id) = self.window {
+                    return window::toggle_maximize(id);
+                }
+            }
+            Msg::Close => {
+                if let Some(id) = self.window {
+                    return window::close(id);
                 }
             }
             // Switching views is frequent, so it is instant: no animation.
@@ -471,10 +508,52 @@ impl App {
             Msg::SetTheme(t) => {
                 self.config.theme = t;
                 self.save_config();
-                // The title bar is drawn by Windows; the backdrop is not.
-                if self.glass {
+                if self.config.glass {
                     win_ui::set_dark_titlebar(self.dark());
+                    win_ui::set_dark_titlebar_titled(win_ui::WIDGET_TITLE, self.dark());
                 }
+            }
+            Msg::SetGlass(on) => {
+                self.config.glass = on;
+                self.save_config();
+                if on {
+                    win_ui::apply_backdrop(self.dark());
+                } else {
+                    win_ui::clear_backdrop();
+                }
+                // The widget is re-pinned either way: the pin also applies or
+                // clears its own backdrop.
+                if self.widget.is_some() {
+                    win_ui::pin_widget(on, self.dark());
+                }
+            }
+            Msg::SetWidget(on) => {
+                self.config.widget = on;
+                self.save_config();
+                if on {
+                    return self.open_widget();
+                } else {
+                    return self.close_widget();
+                }
+            }
+            Msg::WidgetDrag => {
+                if let Some(id) = self.widget {
+                    return window::drag(id);
+                }
+            }
+            Msg::WidgetTick => {
+                // Fresh numbers for the dial; the main window's ticker does
+                // this for it, the widget does it for itself.
+                self.snap = self.source.load();
+                self.tracker_running = win::tracker_running();
+                if let Some((x, y)) = win_ui::widget_pos() {
+                    if (x, y) != self.config.widget_pos {
+                        self.config.widget_pos = (x, y);
+                        // Position is widget-only; the tracker needn't reload.
+                        let _ = self.config.save();
+                    }
+                }
+                win_ui::keep_widget_at_bottom();
             }
             Msg::Export(f) => self.export_note = Some(self.export(f)),
             Msg::Reveal => {
@@ -513,7 +592,6 @@ impl App {
                     .then(|| self.snap.week.iter().rev().skip(1).find(|d| d.1.total > 0).or(self.snap.week.last()).map(|d| d.0))
                     .flatten();
                 self.focus = (shot == Shot::TodayFocus).then(|| self.today_names().into_iter().next()).flatten();
-                self.focus_prev = None;
                 return Task::perform(async { std::thread::sleep(Duration::from_millis(900)) }, move |_| Msg::CaptureShoot(i));
             }
             Msg::CaptureShoot(i) => {
@@ -534,8 +612,12 @@ impl App {
         Task::none()
     }
 
-    fn view(&self, _: window::Id) -> iced::Element<'_, Msg> {
-        views::view(self)
+    fn view(&self, id: window::Id) -> iced::Element<'_, Msg> {
+        if self.widget == Some(id) {
+            views::widget(self)
+        } else {
+            views::view(self)
+        }
     }
 
     fn subscription(&self) -> Subscription<Msg> {
@@ -544,8 +626,8 @@ impl App {
             subs.push(Subscription::run(refresh_ticker).map(|_| Msg::Refresh));
             subs.push(keyboard::listen().map(Msg::Key));
         }
-        if self.animating() {
-            subs.push(window::frames().map(|_| Msg::Frame));
+        if self.widget.is_some() && self.capture.is_none() {
+            subs.push(Subscription::run(widget_ticker).map(|_| Msg::WidgetTick));
         }
         Subscription::batch(subs)
     }
@@ -578,6 +660,21 @@ fn refresh_ticker() -> impl Stream<Item = ()> {
         let (done_tx, done_rx) = iced::futures::channel::oneshot::channel();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(30));
+            let _ = done_tx.send(());
+        });
+        if done_rx.await.is_err() || tx.send(()).await.is_err() {
+            break;
+        }
+    })
+}
+
+/// One tick every 2 s while the widget is open: fresh numbers for the dial,
+/// the position saved after a drag, and the pin to the desktop re-asserted.
+fn widget_ticker() -> impl Stream<Item = ()> {
+    stream::channel(1, async |mut tx: Sender<()>| loop {
+        let (done_tx, done_rx) = iced::futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(2));
             let _ = done_tx.send(());
         });
         if done_rx.await.is_err() || tx.send(()).await.is_err() {

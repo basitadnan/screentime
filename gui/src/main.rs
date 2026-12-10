@@ -7,7 +7,6 @@ mod app;
 mod chart;
 mod data;
 mod palette;
-mod smooth;
 mod style;
 mod views;
 

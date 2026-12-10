@@ -4,10 +4,11 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr::null_mut;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows_sys::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMSBT_TRANSIENTWINDOW, DWMWCP_ROUND,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWCP_DEFAULT,
+    DWMWCP_ROUND,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
@@ -21,8 +22,11 @@ use windows_sys::Win32::System::Registry::{
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::Shell::{FOLDERID_Downloads, SHDefExtractIconW, SHGetKnownFolderPath};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, DestroyIcon, EnumWindows, GetClassNameW, GetIconInfo,
-    GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible, HICON, ICONINFO,
+    AllowSetForegroundWindow, DestroyIcon, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW,
+    GetIconInfo, GetWindowTextW, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
+    IsIconic, IsWindowVisible, SetWindowLongW, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE,
+    HICON, ICONINFO, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 use crate::win::{from_wide, wide};
@@ -171,22 +175,48 @@ pub fn allow_any_foreground() {
     unsafe { AllowSetForegroundWindow(ASFW_ANY) };
 }
 
+/// The main window's title. Two windows share the process (main + desktop
+/// widget), so lookups go by exact title, not just "some window of ours".
+pub const APP_TITLE: &str = "Screentime";
+/// The desktop widget's title.
+pub const WIDGET_TITLE: &str = "Screentime Widget";
+
 /// Windows 11 Acrylic behind the window, with rounded corners and a title bar
 /// that matches the theme. Acrylic blurs whatever is behind the window (Mica
 /// only tints with the wallpaper), which is what makes translucent panels read
 /// as frosted glass. False when the compositor refuses (Windows 10, a remote
 /// session, transparency turned off), and the caller keeps an opaque window.
 pub fn apply_backdrop(dark: bool) -> bool {
-    let Some(hwnd) = own_window() else { return false };
+    apply_backdrop_titled(APP_TITLE, dark)
+}
+
+/// The same, for whichever of our windows carries `title`.
+pub fn apply_backdrop_titled(title: &str, dark: bool) -> bool {
+    let Some(hwnd) = own_window_titled(title) else { return false };
     let ok = set_attribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW);
     let _ = set_attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
-    let _ = set_dark_titlebar(dark);
+    let _ = set_dark_titlebar_titled(title, dark);
     ok
+}
+
+/// Turn the optional Windows backdrop back off.
+pub fn clear_backdrop() {
+    clear_backdrop_titled(APP_TITLE);
+}
+
+pub fn clear_backdrop_titled(title: &str) {
+    let Some(hwnd) = own_window_titled(title) else { return };
+    let _ = set_attribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE);
+    let _ = set_attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT);
 }
 
 /// The title bar is drawn by Windows, not by us, so it has to be told.
 pub fn set_dark_titlebar(dark: bool) -> bool {
-    match own_window() {
+    set_dark_titlebar_titled(APP_TITLE, dark)
+}
+
+pub fn set_dark_titlebar_titled(title: &str, dark: bool) -> bool {
+    match own_window_titled(title) {
         Some(hwnd) => set_attribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, i32::from(dark)),
         None => false,
     }
@@ -203,13 +233,15 @@ fn set_attribute(hwnd: HWND, attribute: i32, value: i32) -> bool {
     }
 }
 
-/// Our own top-level window. iced 0.14 does not hand out the handle, so the
-/// only way to reach it is to look for a visible winit window of this process.
-/// winit 0.30 registers it under the plain Windows class "Window Class"; its
-/// hidden helper windows share the process but have no title.
-fn own_window() -> Option<HWND> {
+/// Our own top-level window with exactly this title. iced 0.14 does not hand
+/// out the handle, so the only way to reach it is to look for a visible winit
+/// window of this process. winit 0.30 registers it under the plain Windows
+/// class "Window Class"; its hidden helper windows share the process but have
+/// no title, and other apps (Nook) share the class, so the title must match.
+fn own_window_titled(title: &str) -> Option<HWND> {
     struct Find {
         pid: u32,
+        title: String,
         found: HWND,
     }
     unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> i32 {
@@ -217,18 +249,131 @@ fn own_window() -> Option<HWND> {
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, &mut pid);
         if pid == f.pid && IsWindowVisible(hwnd) != 0 {
-            let mut cls = [0u16; 32];
-            let n = GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32);
-            if from_wide(&cls[..n.max(0) as usize]) == "Window Class" && GetWindowTextLengthW(hwnd) > 0 {
-                f.found = hwnd;
-                return 0; // stop
+            let mut buf = [0u16; 64];
+            let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            if n > 0 && from_wide(&buf[..n as usize]) == f.title {
+                let mut cls = [0u16; 32];
+                let cn = GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32);
+                if from_wide(&cls[..cn.max(0) as usize]) == "Window Class" {
+                    f.found = hwnd;
+                    return 0; // stop
+                }
             }
         }
         1
     }
-    let mut f = Find { pid: unsafe { GetCurrentProcessId() }, found: null_mut() };
+    let mut f = Find { pid: unsafe { GetCurrentProcessId() }, title: title.to_string(), found: null_mut() };
     unsafe { EnumWindows(Some(cb), &mut f as *mut Find as LPARAM) };
     (!f.found.is_null()).then_some(f.found)
+}
+
+// ------------------------------------------------------------------ widget
+
+/// Turn the widget window into a desktop fixture: no taskbar button, no
+/// Alt-Tab entry, never activated by a click, and pinned to the bottom of the
+/// z-order so every window sits above it — the Rainmeter-skin position. The
+/// Acrylic backdrop keeps working because the window stays top-level
+/// (parenting it into the desktop layer would cost the blur). Call again
+/// after a theme or glass change; harmless if the window is gone.
+pub fn pin_widget(glass: bool, dark: bool) {
+    let Some(hwnd) = own_window_titled(WIDGET_TITLE) else { return };
+    unsafe {
+        let ex = GetWindowLongW(hwnd, -20); // GWL_EXSTYLE
+        SetWindowLongW(hwnd, -20, ex | (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) as i32);
+    }
+    if glass {
+        apply_backdrop_titled(WIDGET_TITLE, dark);
+    } else {
+        clear_backdrop_titled(WIDGET_TITLE);
+    }
+    keep_widget_at_bottom();
+}
+
+/// Put the widget back behind every app window: restore it if Show Desktop
+/// (Win+D) minimized it, then slot it in directly above the desktop's own
+/// layer (wallpaper + icons) and below everything else, without taking focus.
+/// Plain `HWND_BOTTOM` would be *under* the wallpaper layer and never
+/// visible, so the desktop window itself is the anchor. Cheap enough to call
+/// every couple of seconds.
+pub fn keep_widget_at_bottom() {
+    let Some(hwnd) = own_window_titled(WIDGET_TITLE) else { return };
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        // SetWindowPos places the window directly above hWndInsertAfter, so
+        // the desktop's own window is exactly the right anchor.
+        // No desktop layer found: leave the z-order alone.
+        if let Some(host) = desktop_icon_host() {
+            SetWindowPos(hwnd, host, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+}
+
+/// The top-level window that hosts the desktop icons: Progman normally, a
+/// WorkerW once a wallpaper app has split the desktop (the 0x052C trick).
+fn desktop_icon_host() -> Option<HWND> {
+    unsafe {
+        let progman = FindWindowW(wide("Progman").as_ptr(), null_mut());
+        if !progman.is_null()
+            && !FindWindowExW(progman, null_mut(), wide("SHELLDLL_DefView").as_ptr(), null_mut()).is_null()
+        {
+            return Some(progman);
+        }
+        let mut host: isize = 0;
+        // EnumWindows reports FALSE when the callback stops early, so only
+        // the handle counts here.
+        EnumWindows(Some(workerw_with_icons), &mut host as *mut isize as LPARAM);
+        (host != 0).then_some(host as HWND)
+    }
+}
+
+unsafe extern "system" fn workerw_with_icons(hwnd: HWND, lp: LPARAM) -> i32 {
+    let out = lp as *mut isize;
+    let mut cls = [0u16; 32];
+    let n = GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32);
+    if from_wide(&cls[..n.max(0) as usize]) == "WorkerW"
+        && !FindWindowExW(hwnd, null_mut(), wide("SHELLDLL_DefView").as_ptr(), null_mut()).is_null()
+    {
+        *out = hwnd as isize;
+        return 0; // stop, found it
+    }
+    1
+}
+
+/// Move the widget to a spot in physical pixels (the saved position).
+pub fn move_widget(x: i32, y: i32) {
+    let Some(hwnd) = own_window_titled(WIDGET_TITLE) else { return };
+    unsafe {
+        SetWindowPos(hwnd, null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
+/// Where the widget sits now, in physical pixels; none while minimized, so a
+/// Show Desktop between ticks is never saved as a position.
+pub fn widget_pos() -> Option<(i32, i32)> {
+    let hwnd = own_window_titled(WIDGET_TITLE)?;
+    if unsafe { IsIconic(hwnd) != 0 } {
+        return None;
+    }
+    let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    if unsafe { GetWindowRect(hwnd, &mut rc) } == 0 {
+        return None;
+    }
+    Some((rc.left, rc.top))
+}
+
+/// A sensible first spot for the widget: the bottom-right of the work area
+/// (above the taskbar), in physical pixels.
+pub fn default_widget_pos() -> (i32, i32) {
+    unsafe {
+        let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rc as *mut _ as *mut c_void, 0) == 0 {
+            (100, 100)
+        } else {
+            (rc.right - 420, rc.bottom - 460)
+        }
+    }
 }
 
 #[cfg(test)]

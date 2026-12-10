@@ -7,23 +7,17 @@
 
 use iced::font::{Family, Weight};
 use iced::widget::{button, container, scrollable, toggler};
-use iced::{border, Background, Border, Color, Font, Shadow, Theme};
+use iced::{border, Background, Border, Color, Font, Shadow, Theme, Vector};
 
-pub const FONT_FILES: [&[u8]; 4] = [
-    include_bytes!("../assets/fonts/Bricolage-Regular.ttf"),
-    include_bytes!("../assets/fonts/Bricolage-Medium.ttf"),
-    include_bytes!("../assets/fonts/Bricolage-SemiBold.ttf"),
-    include_bytes!("../assets/fonts/BricolageDisplay-SemiBold.ttf"),
-];
-
-pub const TEXT: Font = Font::with_name("Bricolage Grotesque");
+/// The system UI font; no font bytes are bundled into the app.
+pub const TEXT: Font = Font { family: Family::Name("Segoe UI Variable"), ..Font::DEFAULT };
 pub const MEDIUM: Font = Font { weight: Weight::Medium, ..TEXT };
 pub const SEMIBOLD: Font = Font { weight: Weight::Semibold, ..TEXT };
-pub const DISPLAY: Font = Font { family: Family::Name("Bricolage Grotesque Display"), weight: Weight::Semibold, ..Font::DEFAULT };
+pub const DISPLAY: Font = Font { weight: Weight::Semibold, ..TEXT };
 
 /// Type scale (logical px). One size per role.
 pub mod size {
-    pub const DIAL: f32 = 44.0;
+    pub const DIAL: f32 = 40.0;
     pub const TITLE: f32 = 34.0;
     pub const HEADING: f32 = 16.0;
     pub const BODY: f32 = 14.0;
@@ -64,28 +58,28 @@ const fn rgb(hex: u32) -> Color {
 
 pub const LIGHT: Colors = Colors {
     dark: false,
-    bg: rgb(0xF4F3F0),
-    surface: rgb(0xEAE8E3),
-    surface_strong: rgb(0xE0DDD7),
-    hairline: rgb(0xDDD9D2),
-    ink: rgb(0x1C1A17),
-    ink2: rgb(0x57534D),
-    ink3: rgb(0x6B665F),
-    track: rgb(0xEAE7E2),
-    track_past: rgb(0xDCD8D1),
+    bg: rgb(0xF7F8FA),
+    surface: rgb(0xFFFFFF),
+    surface_strong: rgb(0xE8ECF2),
+    hairline: rgb(0xC4CBD5),
+    ink: rgb(0x14171B),
+    ink2: rgb(0x353B43),
+    ink3: rgb(0x4A515B),
+    track: rgb(0xC8D0DA),
+    track_past: rgb(0x7D8C9D),
 };
 
 pub const DARK: Colors = Colors {
     dark: true,
-    bg: rgb(0x181716),
-    surface: rgb(0x23211F),
-    surface_strong: rgb(0x2D2B28),
-    hairline: rgb(0x33302C),
-    ink: rgb(0xEEECE7),
-    ink2: rgb(0xB0ABA3),
-    ink3: rgb(0x948F87),
-    track: rgb(0x211F1D),
-    track_past: rgb(0x2F2C29),
+    bg: rgb(0x0B1220),
+    surface: rgb(0xFFFFFF),
+    surface_strong: rgb(0x273244),
+    hairline: rgb(0x546075),
+    ink: rgb(0xF6F8FA),
+    ink2: rgb(0xD9DFE8),
+    ink3: rgb(0xBBC4D0),
+    track: rgb(0x334154),
+    track_past: rgb(0x7C91A8),
 };
 
 pub fn colors(dark: bool) -> Colors {
@@ -97,21 +91,19 @@ pub fn colors(dark: bool) -> Colors {
 }
 
 impl Colors {
-    /// The same palette with alpha on the surfaces so the blurred DWM
-    /// backdrop shows through. Text stays opaque for legibility.
+    /// Translucent surfaces for glass. `bg` stays opaque for button text and
+    /// the theme palette; the window tint is applied in `window`.
     pub fn glass(self) -> Self {
-        let (bg, surface, strong, hair, track, past) = if self.dark {
-            (0.35, 0.55, 0.70, 0.70, 0.45, 0.55)
+        let (bg, surface, strong, hair) = if self.dark {
+            (0.18, 0.08, 0.14, 0.22)
         } else {
-            (0.42, 0.70, 0.82, 0.85, 0.50, 0.60)
+            (0.30, 0.50, 0.78, 0.85)
         };
         Self {
             bg: alpha(self.bg, bg),
             surface: alpha(self.surface, surface),
             surface_strong: alpha(self.surface_strong, strong),
             hairline: alpha(self.hairline, hair),
-            track: alpha(self.track, track),
-            track_past: alpha(self.track_past, past),
             ..self
         }
     }
@@ -137,9 +129,55 @@ pub const fn alpha(c: Color, a: f32) -> Color {
 
 // ------------------------------------------------------------------ styles
 
-/// The window itself. `App::colors` has already applied the glass alphas.
+/// A light wash over the cached canvas, not a second opaque background.
 pub fn window(c: Colors) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style { background: Some(c.bg.into()), text_color: Some(c.ink), ..Default::default() }
+}
+
+/// The reusable frosted panel. Radius 26; `pill` below is fully rounded.
+pub fn glass_card(c: Colors, radius: f32) -> impl Fn(&Theme) -> container::Style {
+    let fill = if c.dark { alpha(Color::WHITE, 0.08) } else { alpha(Color::WHITE, 0.52) };
+    let edge = if c.dark { alpha(Color::WHITE, 0.14) } else { alpha(Color::WHITE, 0.70) };
+    let shadow = if c.dark {
+        Shadow { color: alpha(Color::BLACK, 0.40), offset: Vector::new(0.0, 8.0), blur_radius: 24.0 }
+    } else {
+        Shadow { color: alpha(Color::BLACK, 0.10), offset: Vector::new(0.0, 6.0), blur_radius: 18.0 }
+    };
+    move |_| container::Style {
+        background: Some(fill.into()),
+        border: Border { color: edge, width: 1.0, ..border::rounded(radius) },
+        shadow,
+        text_color: Some(c.ink),
+        ..Default::default()
+    }
+}
+
+pub const CARD_RADIUS: f32 = 26.0;
+pub const PILL_RADIUS: f32 = 99.0;
+
+/// The desktop widget's tile: the same glass tint as the window, rounded on
+/// its own because it can be parented below the rounded-corner DWM frame.
+pub fn widget_tile(c: Colors) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(c.bg.into()),
+        border: Border { color: c.hairline, width: 1.0, ..border::rounded(22.0) },
+        shadow: if c.dark {
+            Shadow { color: alpha(Color::BLACK, 0.40), offset: Vector::new(0.0, 8.0), blur_radius: 24.0 }
+        } else {
+            Shadow { color: alpha(Color::BLACK, 0.10), offset: Vector::new(0.0, 6.0), blur_radius: 18.0 }
+        },
+        text_color: Some(c.ink),
+        ..Default::default()
+    }
+}
+
+/// Our own title bar: no Windows frame, so no mismatched strip.
+pub fn titlebar(c: Colors) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(alpha(c.bg, if c.dark { 0.24 } else { 0.36 }).into()),
+        text_color: Some(c.ink),
+        ..Default::default()
+    }
 }
 
 pub fn fill(color: Color, radius: f32) -> impl Fn(&Theme) -> container::Style {
@@ -162,7 +200,7 @@ pub fn panel(color: Color, radius: f32) -> impl Fn(&Theme) -> container::Style {
 /// Hollow ring (the "paused" status mark).
 pub fn ring(color: Color) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
-        border: Border { radius: 99.0.into(), width: 1.5, color },
+        border: Border { radius: PILL_RADIUS.into(), width: 1.5, color },
         ..Default::default()
     }
 }

@@ -42,14 +42,31 @@ pub struct Config {
     /// Tracking paused by the user.
     pub paused: bool,
     pub theme: ThemePref,
+    /// Optional Windows DWM glass: a real blur of what is behind the window.
+    /// Off by default; the name  is still read for older configs.
+    pub glass: bool,
     /// The first-run "start at login?" question is still unanswered. Only a
     /// fresh install sets it; an existing config without the key never asks.
     pub ask_startup: bool,
+    /// The desktop widget: a small always-behind dial on the desktop.
+    /// Off by default.
+    pub widget: bool,
+    /// Where the widget was last dragged, in physical pixels. `0,0` means
+    /// "no spot yet", so the widget opens near the bottom-right corner.
+    pub widget_pos: (i32, i32),
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { idle_minutes: 5, paused: false, theme: ThemePref::System, ask_startup: false }
+        Self {
+            idle_minutes: 5,
+            paused: false,
+            theme: ThemePref::System,
+            glass: false,
+            ask_startup: false,
+            widget: false,
+            widget_pos: (0, 0),
+        }
     }
 }
 
@@ -82,6 +99,15 @@ impl Config {
                 }
                 "paused" => c.paused = matches!(v, "true" | "1" | "yes"),
                 "ask_startup" => c.ask_startup = matches!(v, "true" | "1" | "yes"),
+                "glass" | "backdrop" => c.glass = matches!(v, "true" | "1" | "yes"),
+                "widget" => c.widget = matches!(v, "true" | "1" | "yes"),
+                "widget_pos" => {
+                    if let Some((x, y)) = v.split_once(',').and_then(|(x, y)| {
+                        Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+                    }) {
+                        c.widget_pos = (x, y);
+                    }
+                }
                 "theme" => {
                     c.theme = ThemePref::ALL.into_iter().find(|t| t.as_str() == v).unwrap_or_default()
                 }
@@ -92,12 +118,20 @@ impl Config {
     }
 
     pub fn to_text(&self) -> String {
+        let widget_pos = if self.widget_pos == (0, 0) {
+            String::new()
+        } else {
+            format!("widget_pos = {},{}\n", self.widget_pos.0, self.widget_pos.1)
+        };
         format!(
             "# Screentime settings. Edited by the app; safe to edit by hand.\n\
-             idle_minutes = {}\npaused = {}\ntheme = {}\n{}",
+             idle_minutes = {}\npaused = {}\ntheme = {}\n{}{}{}{}",
             self.idle_minutes,
             self.paused,
             self.theme.as_str(),
+            if self.glass { "glass = true\n" } else { "" },
+            if self.widget { "widget = true\n" } else { "" },
+            widget_pos,
             if self.ask_startup { "ask_startup = true\n" } else { "" }
         )
     }
@@ -125,8 +159,18 @@ mod tests {
     #[test]
     fn round_trips() {
         for ask_startup in [false, true] {
-            let c = Config { idle_minutes: 10, paused: true, theme: ThemePref::Dark, ask_startup };
-            assert_eq!(Config::parse(&c.to_text()), c);
+            for widget in [false, true] {
+                let c = Config {
+                    idle_minutes: 10,
+                    paused: true,
+                    theme: ThemePref::Dark,
+                    glass: false,
+                    ask_startup,
+                    widget,
+                    widget_pos: if widget { (120, 80) } else { (0, 0) },
+                };
+                assert_eq!(Config::parse(&c.to_text()), c);
+            }
         }
     }
 

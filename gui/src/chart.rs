@@ -50,6 +50,23 @@ fn arc(f: &mut Frame, center: Point, r: f32, a0: f32, a1: f32, width: f32, color
     f.stroke(&path, Stroke::default().with_color(color).with_width(width).with_line_cap(LineCap::Butt));
 }
 
+fn rgb(hex: u32) -> Color {
+    Color::from_rgb(((hex >> 16) & 255) as f32 / 255.0, ((hex >> 8) & 255) as f32 / 255.0, (hex & 255) as f32 / 255.0)
+}
+
+/// A grey app would disappear into the translucent track, so give it a colour.
+fn saturated(color: Color, dark: bool) -> Color {
+    let hi = color.r.max(color.g).max(color.b);
+    let lo = color.r.min(color.g).min(color.b);
+    if hi - lo > 0.12 {
+        color
+    } else if dark {
+        rgb(0x6FA8FF)
+    } else {
+        rgb(0x2F6FE0)
+    }
+}
+
 /// Narrowest arc on the small week dials, so a short day still shows.
 const MIN_ARC: f32 = 0.009; // radians, about half a degree
 /// Overlap between neighbouring arcs, so no hairline of track shows between.
@@ -91,15 +108,13 @@ pub struct Dial {
     pub focus: Option<usize>,
     pub focus_prev: Option<usize>,
     pub focus_t: f32,
-    /// Opening sweep, 0..1.
-    pub reveal: f32,
     /// Shown in the centre when there is no data.
     pub empty: Option<String>,
     pub c: Colors,
 }
 
 pub const DIAL_HEIGHT: f32 = 316.0;
-const BAND: f32 = 22.0;
+const BAND: f32 = 26.0;
 
 struct Geo {
     center: Point,
@@ -137,7 +152,7 @@ impl Dial {
         let of = |focus: Option<usize>| match focus {
             None => 1.0,
             Some(f) if f == key => 1.0,
-            Some(_) => 0.16,
+            Some(_) => 0.32,
         };
         let (a, b) = (of(self.focus_prev), of(self.focus));
         a + (b - a) * ease_out(self.focus_t)
@@ -171,23 +186,29 @@ impl canvas::Program<Msg> for Dial {
         let mid = r - BAND / 2.0;
         let len = self.length;
 
-        // Track: the whole day, and the part of it already lived.
-        f.stroke(&Path::circle(center, mid), Stroke::default().with_color(c.track).with_width(BAND));
+        // A visible translucent track with a thin outline on both edges.
+        let edge = if c.dark { style::alpha(Color::WHITE, 0.28) } else { style::alpha(c.ink, 0.26) };
+        let track = if c.dark { style::alpha(Color::WHITE, 0.12) } else { style::alpha(c.ink, 0.10) };
+        let lived = if c.dark { style::alpha(Color::WHITE, 0.07) } else { style::alpha(c.ink, 0.06) };
+        f.stroke(&Path::circle(center, mid), Stroke::default().with_color(track).with_width(BAND));
         let lived_end = self.now.unwrap_or(len);
-        let reveal_to = (lived_end as f32 * ease_out(self.reveal)) as i64;
+        let reveal_to = lived_end;
         if reveal_to > 0 {
-            arc(&mut f, center, mid, angle(0, len), angle(reveal_to, len), BAND, c.track_past);
+            arc(&mut f, center, mid, angle(0, len), angle(reveal_to, len), BAND, lived);
+        }
+        for offset in [-BAND / 2.0, BAND / 2.0] {
+            f.stroke(&Path::circle(center, mid + offset), Stroke::default().with_color(edge).with_width(1.0));
         }
 
         // Hour ticks outside the band; the quarters carry numbers instead.
         for h in (0..24).filter(|h| h % 6 != 0) {
             let a = angle(h * len / 24, len);
             let tick = Path::line(polar(center, r + 4.0, a), polar(center, r + 8.0, a));
-            f.stroke(&tick, Stroke::default().with_color(c.hairline).with_width(1.0));
+            f.stroke(&tick, Stroke::default().with_color(edge).with_width(1.0));
         }
         for (h, label) in [(0, "0"), (6, "6"), (12, "12"), (18, "18")] {
             let a = angle(h * len / 24, len);
-            f.fill_text(text(label, polar(center, r + 14.0, a), c.ink3, size::CAPTION, TEXT, Alignment::Center));
+            f.fill_text(text(label, polar(center, r + 15.0, a), c.ink, size::BODY, SEMIBOLD, Alignment::Center));
         }
 
         // The apps, revealed clockwise from midnight when the window opens.
@@ -200,7 +221,7 @@ impl canvas::Program<Msg> for Dial {
             // stripe. A sliver of overlap hides antialiasing seams.
             let (a0, a1) = (angle(s.start, len) - SEAM, angle(end, len) + SEAM);
             let key = &self.keys[s.key];
-            let mut color = style::alpha(key.color, self.alpha(s.key));
+            let mut color = style::alpha(saturated(key.color, c.dark), self.alpha(s.key));
             if Some(i) == *hovered {
                 color.a = 1.0;
             }
@@ -225,19 +246,19 @@ impl canvas::Program<Msg> for Dial {
             f.fill_text(text(key.name.clone(), line(-34.0), c.ink2, size::BODY, MEDIUM, Alignment::Center));
             f.fill_text(text(fmt_duration(s.end - s.start), line(2.0), c.ink, size::DIAL * 0.8, DISPLAY, Alignment::Center));
             let range = format!("{} – {}", clock(self.date, s.start), clock(self.date, s.end));
-            f.fill_text(text(range, line(36.0), c.ink3, size::CAPTION, TEXT, Alignment::Center));
+            f.fill_text(text(range, line(36.0), c.ink2, size::CAPTION, TEXT, Alignment::Center));
         } else if let Some(k) = self.focus.and_then(|k| self.keys.get(k)) {
             f.fill_text(text(k.name.clone(), line(-36.0), c.ink2, size::BODY, MEDIUM, Alignment::Center));
             f.fill_text(text(fmt_duration(k.secs), line(0.0), c.ink, size::DIAL, DISPLAY, Alignment::Center));
             let pct = (k.secs * 100).checked_div(self.total).unwrap_or(0);
             let share = if pct == 0 { "Under 1% of screen time".to_string() } else { format!("{pct}% of screen time") };
-            f.fill_text(text(share, line(36.0), c.ink3, size::CAPTION, TEXT, Alignment::Center));
+            f.fill_text(text(share, line(36.0), c.ink2, size::CAPTION, TEXT, Alignment::Center));
         } else if let Some(msg) = &self.empty {
             f.fill_text(text(msg.clone(), line(0.0), c.ink2, size::HEADING, MEDIUM, Alignment::Center));
         } else {
             f.fill_text(text(fmt_duration(self.total), line(-6.0), c.ink, size::DIAL, DISPLAY, Alignment::Center));
             let label = if self.now.is_some() { "screen time today" } else { "screen time" };
-            f.fill_text(text(label, line(30.0), c.ink3, size::CAPTION, TEXT, Alignment::Center));
+            f.fill_text(text(label, line(30.0), c.ink2, size::CAPTION, TEXT, Alignment::Center));
         }
         vec![f.into_geometry()]
     }
@@ -248,6 +269,105 @@ impl canvas::Program<Msg> for Dial {
         } else {
             mouse::Interaction::default()
         }
+    }
+}
+
+// -------------------------------------------------------------- widget dial
+
+/// The desktop widget's dial: track, arcs, now-mark, and the total in the
+/// middle. No hour labels and no hover — the whole tile is one drag handle.
+pub struct MiniDial {
+    pub length: i64,
+    pub now: Option<i64>,
+    /// (start, end, colour) with the colour already resolved.
+    pub pieces: Vec<(i64, i64, Color)>,
+    pub total: i64,
+    pub empty: Option<String>,
+    pub c: Colors,
+}
+
+const MINI_BAND: f32 = 15.0;
+
+impl canvas::Program<Msg> for MiniDial {
+    type State = ();
+
+    fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
+        let c = self.c;
+        let mut f = Frame::new(renderer, bounds.size());
+        let len = self.length;
+        let center = Point::new(bounds.width / 2.0, bounds.height / 2.0);
+        let r = (bounds.width.min(bounds.height) / 2.0 - 8.0).max(30.0);
+        let mid = r - MINI_BAND / 2.0;
+
+        let edge = if c.dark { style::alpha(Color::WHITE, 0.28) } else { style::alpha(c.ink, 0.26) };
+        let track = if c.dark { style::alpha(Color::WHITE, 0.12) } else { style::alpha(c.ink, 0.10) };
+        let lived = if c.dark { style::alpha(Color::WHITE, 0.07) } else { style::alpha(c.ink, 0.06) };
+        f.stroke(&Path::circle(center, mid), Stroke::default().with_color(track).with_width(MINI_BAND));
+        let reveal_to = self.now.unwrap_or(len);
+        if reveal_to > 0 {
+            arc(&mut f, center, mid, angle(0, len), angle(reveal_to, len), MINI_BAND, lived);
+        }
+        for offset in [-MINI_BAND / 2.0, MINI_BAND / 2.0] {
+            f.stroke(&Path::circle(center, mid + offset), Stroke::default().with_color(edge).with_width(1.0));
+        }
+        for &(s, e, color) in &self.pieces {
+            let (a0, a1) = (angle(s, len) - SEAM, angle(e, len) + SEAM);
+            arc(&mut f, center, mid, a0, a1.max(a0 + MIN_ARC), MINI_BAND, color);
+        }
+        if let Some(now) = self.now {
+            let a = angle(now, len);
+            f.stroke(
+                &Path::line(polar(center, r - MINI_BAND - 2.0, a), polar(center, r + 2.0, a)),
+                Stroke::default().with_color(c.ink).with_width(2.0).with_line_cap(LineCap::Round),
+            );
+        }
+        let mid_y = center.y;
+        if let Some(msg) = &self.empty {
+            f.fill_text(text(msg.clone(), Point::new(center.x, mid_y), c.ink2, size::BODY, MEDIUM, Alignment::Center));
+        } else {
+            f.fill_text(text(fmt_duration(self.total), Point::new(center.x, mid_y - 4.0), c.ink, 24.0, DISPLAY, Alignment::Center));
+            f.fill_text(text("today", Point::new(center.x, mid_y + 18.0), c.ink2, size::CAPTION, TEXT, Alignment::Center));
+        }
+        vec![f.into_geometry()]
+    }
+}
+
+// -------------------------------------------------------------- sparkline
+
+/// Seven daily totals as a quiet line, for the overview card.
+pub struct Spark {
+    pub values: Vec<i64>,
+    pub c: Colors,
+}
+
+impl canvas::Program<Msg> for Spark {
+    type State = ();
+
+    fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
+        let mut f = Frame::new(renderer, bounds.size());
+        if self.values.is_empty() {
+            return vec![f.into_geometry()];
+        }
+        let max = self.values.iter().copied().max().unwrap_or(1).max(1) as f32;
+        let (pad, w, h) = (5.0, bounds.width - 10.0, bounds.height - 10.0);
+        let n = self.values.len().max(2) as f32;
+        let pts: Vec<Point> = self
+            .values
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| Point::new(pad + w * i as f32 / (n - 1.0), pad + h * (1.0 - v as f32 / max)))
+            .collect();
+        let path = Path::new(|b| {
+            b.move_to(pts[0]);
+            for p in &pts[1..] {
+                b.line_to(*p);
+            }
+        });
+        f.stroke(&path, Stroke::default().with_color(self.c.ink).with_width(2.0).with_line_cap(LineCap::Round));
+        for p in pts {
+            f.fill(&Path::circle(p, 2.5), self.c.ink);
+        }
+        vec![f.into_geometry()]
     }
 }
 
@@ -332,7 +452,7 @@ impl canvas::Program<Msg> for WeekRow {
             f.fill_text(text(label, Point::new(center.x, label_y), lc, size::CAPTION, lf, Alignment::Center));
             // Empty days show no total at all, not "0s".
             if d.total > 0 {
-                f.fill_text(text(fmt_duration(d.total), Point::new(center.x, label_y + 18.0), c.ink3, size::CAPTION, TEXT, Alignment::Center));
+                f.fill_text(text(fmt_duration(d.total), Point::new(center.x, label_y + 18.0), c.ink2, size::CAPTION, TEXT, Alignment::Center));
             }
         }
         vec![f.into_geometry()]
