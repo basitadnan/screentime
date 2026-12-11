@@ -27,8 +27,17 @@ One file, no installer, free. For 64-bit Windows 11 (see [Supported Windows vers
 
 ## Install
 
-1. Download `Screentime.exe` and put it somewhere you will keep it, for example a folder in Documents.
-2. Double-click it. The window opens and tracking starts. Screentime asks once whether to start when you sign in; it only does if you say yes, and you can change it any time in Settings.
+Two ways, same app:
+
+- **Installer.** Download `Screentime-<version>-setup.exe` and run it. It installs for the
+  current user only (no admin prompt) into `%LOCALAPPDATA%\Programs\Screentime`, adds
+  Start-menu and optional desktop shortcuts, and starts the tracker at login. Uninstalling
+  in Settings → Apps removes the login entry and the programs, and leaves your data in
+  `%LOCALAPPDATA%\screentime` alone.
+- **Portable.** Download `Screentime.exe` and put it somewhere you will keep it, for
+  example a folder in Documents. Double-click it. The window opens and tracking starts.
+  Screentime asks once whether to start when you sign in; it only does if you say yes, and
+  you can change it any time in Settings.
 
 The exe is not code signed, so Windows may show "Windows protected your PC". Click **More info**, then **Run anyway**. See [Windows says it's unsafe?](#windows-says-its-unsafe)
 
@@ -140,6 +149,16 @@ This builds three programs in `target\release`:
 - `screentime.exe`: a command line tool (`screentime today`, `week`, `status`, `run`, `stop`, `pause`, `resume`, `startup on|off`, `export --csv|--json`).
 
 Run the tests with `cargo test --workspace`.
+
+The installer is an [Inno Setup](https://jrsoftware.org/isinfo.php) script, kept out of the
+Rust workspace so it costs the app nothing:
+
+```
+iscc installer\screentime.iss
+```
+
+It compresses the three binaries from `target\release` into
+`dist\Screentime-<version>-setup.exe` (per-user install, no admin prompt).
 
 Code layout:
 
